@@ -134,6 +134,23 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         tensor._hisparse_registration = MappedHostTensor(tensor)
 
+    def supports_node_host_pool(self, tensor_parallel_size: int) -> bool:
+        # The Ascend worker fences each replica's writers within its TP group.
+        # pin_node_host_tensor checks the device's ACL capabilities at startup.
+        return True
+
+    def pin_node_host_tensor(self, tensor: torch.Tensor) -> bool:
+        from vllm_ascend.hisparse.host_pool import MappedHostTensor
+
+        try:
+            tensor._hisparse_registration = MappedHostTensor(tensor, pin_shared_mmap=True)
+        except (AttributeError, OSError, RuntimeError) as error:
+            raise RuntimeError(
+                "Ascend node_host_pool_gib requires native ACL AIV mapping and DMA pinning of a shared mmap "
+                f"on every device. Use a compatible driver/runtime or per-rank host_pool_gib. Detail: {error}"
+            ) from error
+        return True
+
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         registration = tensor._hisparse_registration
         registration.close()
