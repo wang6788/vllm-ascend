@@ -98,6 +98,32 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+### Sharing Host capacity across local DP replicas
+
+With the matching vLLM Core node-pool implementation, a standalone
+`HiSparseConnector` can allocate one Host pool for all local DP replicas.
+For example, to share 4 GiB across two replicas, use the attention and cache
+dtype settings for your device above with the following options.
+
+```bash
+--data-parallel-size 2 --data-parallel-size-local 2 \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"node_host_pool_gib":4}}'
+```
+
+Each DP replica can use free blocks from the entire pool. Its TP leader
+writes the Main KV mirror for its own requests. The Indexer KV remains on
+each NPU. This mode requires a single-node multiprocess launch, PP=PCP=DCP=1,
+and sufficient space in the launcher's shared `/dev/shm`. Configure only
+`node_host_pool_gib` for this pool. MemFabric and MultiConnector use other
+Host storage paths.
+
+Every participating NPU must support native AIV Host access and DMA pinning of
+the same file-backed pages. CANN requires Linux newer than 5.10 for registering
+initially pageable mappings. The native HiSparse path requires an AIV-capable
+driver (HDK 26.1 or later). A device that requires MemFabric for AIV access
+cannot use this mode. Registration failures abort initialization. Use
+`host_pool_gib` to select the per-rank allocation on such a device.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse

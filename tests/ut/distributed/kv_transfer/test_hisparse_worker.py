@@ -151,6 +151,7 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     state.host_write_event = object()
     state.shared_host_region = object() if shared else None
     state._host_write_sync = object() if shared else None
+    state._host_leader_rank = 0
     state._finish_previous_step()
 
     expected: list[object] = ["finish"]
@@ -244,6 +245,7 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker.backend = AscendHiSparseBackend()
     worker.is_host_writer = False
+    worker._node_host_pool = False
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
     worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
 
@@ -286,3 +288,30 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+
+
+@pytest.mark.parametrize("dp_rank,tp_size,tp_rank", [(0, 1, 0), (1, 1, 0), (0, 2, 0), (1, 2, 0), (1, 2, 1)])
+def test_node_pool_uses_local_acl_dma_and_one_writer_per_dp(monkeypatch, dp_rank, tp_size, tp_rank):
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    initialized = Mock()
+    restored = Mock()
+    monkeypatch.setattr(HiSparseConnectorWorker, "initialize", initialized)
+    monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restored)
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.backend = AscendHiSparseBackend()
+    worker.kv_cache_config = NS(hisparse_dp_pool_dir="/dev/shm/session")
+    parallel = NS(data_parallel_rank=dp_rank, tensor_parallel_size=tp_size)
+    pool = NS(vllm_config=NS(kv_transfer_config=None, parallel_config=parallel))
+    region = NS(base_tensor=object())
+    worker.initialize(
+        [NS(runtime=NS(host_pool=pool))], [], 1, 2, "cpu", [], shared_host_region=region, is_host_writer=tp_rank == 0
+    )
+    assert initialized.call_args.kwargs == {"shared_host_region": None, "is_host_writer": tp_rank == 0}
+    assert worker.shared_host_region is region
+    assert (worker._host_write_sync is not None) == (tp_size > 1)
+    worker.is_host_writer = tp_rank == 0
+    worker._restore_pages([])
+    restored.assert_called_once_with([])

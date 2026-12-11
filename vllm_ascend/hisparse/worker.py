@@ -23,12 +23,19 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         *,
         shared_host_region=None,
         is_host_writer=True,
+        host_leader_rank=0,
     ):
         pool = cache_handles[0].runtime.host_pool
-        manager = None
-        if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
+        # Node sharing has a real local CPU mapping on every worker. Core
+        # independently elects each DP replica's TP leader for writeback.
+        self._node_host_pool = getattr(self.kv_cache_config, "hisparse_dp_pool_dir", None) is not None
+        if self._node_host_pool:
+            if shared_host_region is None:
+                raise ValueError("Ascend HiSparse node host pool requires a shared CPU mmap")
+        elif shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
+            shared_host_region = manager.shared_region
         super().initialize(
             cache_handles,
             cache_layer_names,
@@ -40,10 +47,12 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             is_host_writer=is_host_writer,
         )
         self.cache_layer_names = tuple(cache_layer_names)
-        self.shared_host_region = manager.shared_region if manager is not None else None
-        self._host_write_sync = (
-            torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
+        self.shared_host_region = shared_host_region
+        self._host_leader_rank = host_leader_rank if self._node_host_pool else 0
+        sync_tp_writes = shared_host_region is not None and (
+            not self._node_host_pool or pool.vllm_config.parallel_config.tensor_parallel_size > 1
         )
+        self._host_write_sync = torch.zeros(1, dtype=torch.int32, device=device) if sync_tp_writes else None
 
     def _init_dma(self):
         super()._init_dma()
@@ -51,7 +60,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def _restore_pages(self, transfers):
         mapping = None
-        if self.shared_host_region is not None and not self.is_host_writer:
+        if self.shared_host_region is not None and not self.is_host_writer and not self._node_host_pool:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
         with self.backend.host_to_device_dma(mapping):
             super()._restore_pages(transfers)
@@ -63,7 +72,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def _finish_previous_step(self) -> None:
         super()._finish_previous_step()
-        if self.shared_host_region is not None:
+        if self._host_write_sync is not None:
             # All ranks must observe TP0's completed local Host writes before reading Source.
             torch.accelerator.current_stream().wait_event(self.host_write_event)
-            _core.get_tp_group().broadcast(self._host_write_sync, src=0)
+            _core.get_tp_group().broadcast(self._host_write_sync, src=self._host_leader_rank)
