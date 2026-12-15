@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
+import ctypes
+import mmap
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -281,4 +284,106 @@ def test_manager_backend_check_preserves_all_core_worker_entries(monkeypatch, co
 def test_hisparse_pd_requires_hisparse_before_mooncake(config):
     config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
     with pytest.raises(ValueError, match="must precede MooncakeConnectorV2"):
-        host_pool.validate_hisparse_pd_order(config)
+        host_pool.validate_hisparse_transfer_config(config)
+
+
+def test_dp_shared_pool_rejects_memfabric(config):
+    transfer = config.kv_transfer_config
+    transfer.kv_connector = "HiSparseConnector"
+    transfer.kv_connector_extra_config = {"dp_shared_host_pool_gib": 1, "transfer_backend": "memfabric"}
+    with pytest.raises(ValueError, match="native ACL"):
+        host_pool.validate_hisparse_transfer_config(config)
+
+
+def test_dp_shared_pool_rejects_nested_connector(config):
+    child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
+    child["kv_connector_extra_config"] = {"dp_shared_host_pool_gib": 1}
+    with pytest.raises(ValueError, match="standalone HiSparseConnector"):
+        host_pool.validate_hisparse_transfer_config(config)
+
+
+def test_native_mapping_rejects_memfabric_pointer():
+    with pytest.raises(ValueError, match="MemFabric device pointer"):
+        host_pool.MappedHostTensor(torch.empty(1), memfabric_device_ptr=4096, pin_shared_mmap=True)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_dp_shared_pool_uses_core_shared_backing(monkeypatch, core_hisparse_backend, tp_size):
+    from vllm.v1.hisparse import runtime
+
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+
+    region = NS(base_tensor=torch.empty(64, dtype=torch.int8))
+    backend = AscendHiSparseBackend()
+    register = Mock(return_value=True)
+    monkeypatch.setattr(backend, "pin_shared_host_region", register)
+    monkeypatch.setattr(core_hisparse_backend, "get_hisparse_backend", lambda: backend)
+    monkeypatch.setattr(runtime, "get_hisparse_backend", lambda: backend)
+    monkeypatch.setattr(runtime.HiSparseHostPool, "_open_shared_host_region", lambda self: region)
+    monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
+    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
+    host_pool.install()
+    config = NS(
+        hisparse_host_pool_session=NS(directory="/dev/shm/session", dp_rank=0, dp_size=2),
+        hisparse_shared_host_pool=True,
+        kv_cache_tensors=[],
+        hisparse_host_num_blocks=2,
+        hisparse_host_block_stride=32,
+    )
+    pool = runtime.HiSparseHostPool(
+        NS(kv_transfer_config=None, parallel_config=NS(tensor_parallel_size=tp_size)), config
+    )
+    assert pool.allocate(64).data_ptr() == region.base_tensor.data_ptr()
+    assert pool.allocate(64) is pool.backing
+    assert pool.registered is region.base_tensor and pool.pinned[0] is pool.registered
+    register.assert_called_once_with(region.base_tensor)
+
+
+@pytest.mark.parametrize("fail_at", [None, "register", "device_pointer", "null_pointer", "unsupported"])
+def test_dp_shared_pool_registers_dma_and_resolver_mapping(monkeypatch, fail_at):
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+
+    def set_result(output, pointer_type, value):
+        ctypes.cast(output, ctypes.POINTER(pointer_type))[0] = value
+        return 0
+
+    lib = NS(
+        aclrtHostMemMapCapabilities=Mock(
+            side_effect=lambda dev, kind, output: set_result(output, ctypes.c_int, int(fail_at != "unsupported"))
+        ),
+        aclrtHostRegisterV2=Mock(return_value=7 if fail_at == "register" else 0),
+        aclrtHostGetDevicePointer=Mock(
+            side_effect=lambda addr, output, flags: (
+                set_result(output, ctypes.c_void_p, 0 if fail_at == "null_pointer" else 0x3000)
+                if fail_at != "device_pointer"
+                else 9
+            )
+        ),
+        aclrtHostUnregister=Mock(return_value=0),
+    )
+    monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: lib)
+    monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
+    device = torch.device
+    monkeypatch.setattr(torch, "device", lambda *args: device("cpu"))
+    backend = AscendHiSparseBackend()
+    with mmap.mmap(-1, mmap.PAGESIZE) as backing:
+        tensor = torch.frombuffer(backing, dtype=torch.int8)
+        addr = tensor.data_ptr()
+        if fail_at:
+            with pytest.raises(RuntimeError, match="dp_shared_host_pool_gib requires native ACL"):
+                backend.pin_shared_host_region(tensor)
+            assert not hasattr(tensor, "_hisparse_registration")
+            if fail_at in ("device_pointer", "null_pointer"):
+                lib.aclrtHostUnregister.assert_called_once_with(addr)
+            else:
+                lib.aclrtHostUnregister.assert_not_called()
+        else:
+            assert backend.pin_shared_host_region(tensor)
+            assert tensor._hisparse_registration.address_of(tensor[17:]) == 0x3011
+            backend.unpin_tensor(tensor)
+            lib.aclrtHostUnregister.assert_called_once_with(addr)
+        if fail_at == "unsupported":
+            lib.aclrtHostRegisterV2.assert_not_called()
+        else:
+            lib.aclrtHostRegisterV2.assert_called_once_with(addr, mmap.PAGESIZE, 0x10000002)
+        del tensor

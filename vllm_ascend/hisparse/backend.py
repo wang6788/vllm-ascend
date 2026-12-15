@@ -109,12 +109,12 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         from vllm_ascend import ascend_config
         from vllm_ascend.hisparse.cache_ops import _load_resolver
-        from vllm_ascend.hisparse.host_pool import install, validate_hisparse_pd_order
+        from vllm_ascend.hisparse.host_pool import install, validate_hisparse_transfer_config
         from vllm_ascend.utils import bootstrap_custom_op_env
 
         config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
         if config is not None:
-            validate_hisparse_pd_order(config)
+            validate_hisparse_transfer_config(config)
         install()
         if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
             # A5 disables the global custom-op selection policy. HiSparse still
@@ -133,6 +133,23 @@ class AscendHiSparseBackend(HiSparseBackend):
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
         tensor._hisparse_registration = MappedHostTensor(tensor)
+
+    def supports_node_host_pool(self, tensor_parallel_size: int) -> bool:
+        # The Ascend worker fences each replica's writers within its TP group.
+        # pin_shared_host_region checks the device's ACL capabilities at startup.
+        return True
+
+    def pin_shared_host_region(self, tensor: torch.Tensor) -> bool:
+        from vllm_ascend.hisparse.host_pool import MappedHostTensor
+
+        try:
+            tensor._hisparse_registration = MappedHostTensor(tensor, pin_shared_mmap=True)
+        except (AttributeError, OSError, RuntimeError) as error:
+            raise RuntimeError(
+                "Ascend dp_shared_host_pool_gib requires native ACL AIV mapping and DMA pinning of a shared mmap "
+                f"on every device. Use a compatible driver/runtime or per-replica host_pool_gib. Detail: {error}"
+            ) from error
+        return True
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         registration = tensor._hisparse_registration

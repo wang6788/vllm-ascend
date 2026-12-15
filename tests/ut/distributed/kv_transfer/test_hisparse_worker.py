@@ -150,6 +150,7 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     state = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     state.host_write_event = object()
     state.shared_host_region = object() if shared else None
+    state._host_leader_rank = 0
     state._host_write_sync = object() if shared else None
     state._finish_previous_step()
 
@@ -198,7 +199,7 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
     monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker.backend = AscendHiSparseBackend()
-    worker.shared_host_region = None
+    worker._restore_mapping = None
 
     worker._restore_pages([object()])
     with pytest.raises(RuntimeError, match="restore failed"):
@@ -224,6 +225,7 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
 
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
+    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
     submit = Mock()
@@ -243,9 +245,14 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker.backend = AscendHiSparseBackend()
-    worker.is_host_writer = False
+    worker.kv_cache_config = NS(hisparse_host_pool_session=None)
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
-    worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
+    region = NS(base_tensor=NS(_hisparse_registration=mapping))
+    manager = NS(is_host_writer=False, shared_region=region)
+    monkeypatch.setattr(HiSparseConnectorWorker, "initialize", Mock())
+    monkeypatch.setattr(AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
+    pool = NS(vllm_config=NS(parallel_config=NS(tensor_parallel_size=2)))
+    worker.initialize([NS(runtime=NS(host_pool=pool))], [], 1, 2, "cpu", [], shared_host_region=region)
 
     worker._restore_pages([object()])
 
@@ -286,3 +293,54 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+
+
+@pytest.mark.parametrize("tp_size,writer,leader", [(1, True, 0), (2, True, 0), (2, False, 0), (2, False, 1)])
+def test_dp_shared_pool_uses_local_acl_dma_and_core_writer(monkeypatch, tp_size, writer, leader):
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    initialized = Mock()
+    stream = Mock()
+    group = Mock()
+    monkeypatch.setattr(core_worker.HiSparseConnectorWorker, "initialize", initialized)
+    monkeypatch.setattr(core_worker.HiSparseConnectorWorker, "_finish_previous_step", lambda self: None)
+    monkeypatch.setattr(core_worker, "get_tp_group", lambda: group)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.backend = AscendHiSparseBackend()
+    worker.kv_cache_config = NS(hisparse_host_pool_session=NS(dp_rank=1, dp_size=2))
+    pool = NS(vllm_config=NS(parallel_config=NS(tensor_parallel_size=tp_size)))
+    region = NS(base_tensor=object())
+    worker.initialize(
+        [NS(runtime=NS(host_pool=pool))],
+        [],
+        1,
+        2,
+        "cpu",
+        [],
+        shared_host_region=region,
+        is_host_writer=writer,
+        host_leader_rank=leader,
+    )
+    assert initialized.call_args.kwargs == {"shared_host_region": None, "is_host_writer": writer}
+    assert worker.shared_host_region is region
+    assert worker._restore_mapping is None
+    worker.host_write_event = object()
+    worker._finish_previous_step()
+    if tp_size == 1:
+        stream.wait_event.assert_not_called()
+        group.broadcast.assert_not_called()
+    else:
+        stream.wait_event.assert_called_once_with(worker.host_write_event)
+        group.broadcast.assert_called_once_with(worker._host_write_sync, src=leader)
+
+
+def test_dp_shared_pool_requires_worker_mapping():
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.kv_cache_config = NS(hisparse_host_pool_session=NS(dp_rank=0, dp_size=2))
+    with pytest.raises(ValueError, match="shared CPU mmap"):
+        worker.initialize([NS(runtime=NS(host_pool=object()))], [], 1, 2, "cpu", [])

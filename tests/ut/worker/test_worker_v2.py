@@ -52,6 +52,32 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     assert events == expected
 
 
+@pytest.mark.parametrize(
+    ("shared_pool", "engram_offload", "migrate_memory"),
+    [(False, False, True), (False, True, False), (True, False, False)],
+)
+def test_cpu_binding_preserves_registered_host_memory(shared_pool, engram_offload, migrate_memory):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    worker = MagicMock(local_rank=0)
+    worker.model_config.enforce_eager = True
+    worker.vllm_config.compilation_config.compile_sizes = []
+    worker.vllm_config.engram_config.cpu_offload = engram_offload
+    worker.model_runner.kv_cache_config.hisparse_host_pool_session = object() if shared_pool else None
+    with (
+        patch("vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup"),
+        patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=True)),
+        patch("vllm_ascend.worker.worker.current_platform") as platform,
+        patch("vllm_ascend.worker.worker.bind_cpus") as bind,
+        patch("vllm_ascend.worker.worker.set_random_seed"),
+    ):
+        profile.return_value.supports.return_value = False
+        platform.device_id_to_physical_device_id.return_value = 4
+        NPUWorker.compile_or_warm_up_model(worker)
+    bind.assert_called_once_with(0, npu_id=4, migrate_memory=migrate_memory)
+
+
 def test_triton_warmup_failure_prevents_capture():
     from vllm_ascend.worker.worker import NPUWorker
 
