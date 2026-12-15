@@ -100,29 +100,29 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 
 ### Sharing Host capacity across local DP replicas
 
-With the matching vLLM Core node-pool implementation, a standalone
+With the matching vLLM Core shared host pool implementation, a standalone
 `HiSparseConnector` can allocate one Host pool for all local DP replicas.
 For example, to share 4 GiB across two replicas, use the attention and cache
 dtype settings for your device above with the following options.
 
 ```bash
 --data-parallel-size 2 --data-parallel-size-local 2 \
---kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"node_host_pool_gib":4}}'
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"dp_shared_host_pool_gib":4}}'
 ```
 
 Each DP replica can use free blocks from the entire pool. Its TP leader
 writes the Main KV mirror for its own requests. The Indexer KV remains on
 each NPU. This mode requires a single-node multiprocess launch, PP=PCP=DCP=1,
 and sufficient space in the launcher's shared `/dev/shm`. Configure only
-`node_host_pool_gib` for this pool. MemFabric and MultiConnector use other
+`dp_shared_host_pool_gib` for this pool. MemFabric and MultiConnector use other
 Host storage paths.
 
 Every participating NPU must support native AIV Host access and DMA pinning of
-the same file-backed pages. CANN requires Linux newer than 5.10 for registering
-initially pageable mappings. The native HiSparse path requires an AIV-capable
+the same file-backed pages. The runtime checks whether it can register and
+map the entire region on each worker. The native HiSparse path requires an AIV-capable
 driver (HDK 26.1 or later). A device that requires MemFabric for AIV access
 cannot use this mode. Registration failures abort initialization. Use
-`host_pool_gib` to select the per-rank allocation on such a device.
+`host_pool_gib` for a per-replica budget with a supported private pool backend.
 
 ### Combining HiSparse with AscendStore
 

@@ -1175,16 +1175,18 @@ class NPUWorker(GPUWorker):
         # may cause performance degradation at runtime.
         if get_current_hardware_profile().supports(HardwareCapability.ATB_WARMUP):
             self._warm_up_atb()
-        # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
-        # are already registered here; process-wide migration must not revisit
-        # their pinned backing, which may also be shared across NUMA nodes.
+        # Keep thread affinity, but don't migrate already registered Engram
+        # tables or a HiSparse mapping shared by workers on different NUMA nodes.
         if get_ascend_config().enable_cpu_binding:
             engram_config = getattr(self.vllm_config, "engram_config", None)
+            kv_cache_config = getattr(self.model_runner, "kv_cache_config", None)
+            shared_hisparse = getattr(kv_cache_config, "hisparse_host_pool_session", None) is not None
+            offloaded_engram = engram_config is not None and engram_config.cpu_offload
             try:
                 bind_cpus(
                     self.local_rank,
                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
-                    migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                    migrate_memory=not (shared_hisparse or offloaded_engram),
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)

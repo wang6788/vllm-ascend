@@ -13,7 +13,6 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
-import platform
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -41,7 +40,7 @@ _LEGACY_MEMFABRIC_POOL = Lock()
 _shared_owners: list[torch.Tensor] = []
 
 
-def validate_hisparse_pd_order(vllm_config) -> None:
+def validate_hisparse_transfer_config(vllm_config) -> None:
     transfer = vllm_config.kv_transfer_config
     if transfer is None:
         return
@@ -54,17 +53,16 @@ def validate_hisparse_pd_order(vllm_config) -> None:
     names = [child.get("kv_connector") for child in children]
     for index, child in enumerate(children):
         options = child.get("kv_connector_extra_config") or {}
-        if names[index] == "HiSparseConnector" and "node_host_pool_gib" in options:
+        if names[index] == "HiSparseConnector" and "dp_shared_host_pool_gib" in options:
             from vllm.v1.hisparse.backend import HiSparseBackend
 
             if transfer.kv_connector != "HiSparseConnector" or options.get("transfer_backend") == "memfabric":
-                raise ValueError("node_host_pool_gib requires a standalone HiSparseConnector with native ACL mapping")
-            if not hasattr(HiSparseBackend, "pin_node_host_tensor"):
-                raise ValueError("node_host_pool_gib requires vLLM Core with HiSparse node host pool support")
-        if (
-            names[index] == "MooncakeConnectorV2"
-            and (child.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        ):
+                raise ValueError(
+                    "dp_shared_host_pool_gib requires a standalone HiSparseConnector with native ACL mapping"
+                )
+            if not hasattr(HiSparseBackend, "pin_shared_host_region"):
+                raise ValueError("dp_shared_host_pool_gib requires vLLM Core with HiSparse DP shared host pool support")
+        if names[index] == "MooncakeConnectorV2" and options.get("transfer_backend") == "memfabric":
             if "HiSparseConnector" not in names:
                 raise ValueError("MemFabric requires Ascend's HiSparseConnector")
             if names.index("HiSparseConnector") > index:
@@ -179,6 +177,8 @@ class MappedHostTensor:
     def __init__(
         self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None, pin_shared_mmap: bool = False
     ) -> None:
+        if pin_shared_mmap and memfabric_device_ptr is not None:
+            raise ValueError("A HiSparse shared mmap cannot use a MemFabric device pointer")
         if tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse host mapping requires a contiguous CPU tensor")
         self.tensor = tensor
@@ -197,8 +197,7 @@ class MappedHostTensor:
             # The arena releases the mapping during cleanup.
             self.device_ptr = memfabric_device_ptr
             return
-        # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
-        # Check support, then register the pinned host range. close() unregisters it.
+        # Query AIV support on the device that owns this process's mapping.
         self._lib = ctypes.CDLL("libascendcl.so")
         self._lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
         self._lib.aclrtHostUnregister.restype = ctypes.c_int
@@ -239,11 +238,8 @@ class MappedHostTensor:
         # A regular mmap is initially pageable. Core's DMA descriptors carry
         # the local CPU address; the AIV resolver needs a separate local DVA.
         assert self._lib is not None
-        kernel = tuple(int(part) for part in platform.release().split("-")[0].split(".")[:2])
-        if kernel <= (5, 10):
-            raise RuntimeError("HiSparse node_host_pool_gib requires Linux newer than 5.10 for mmap registration")
         if self.host_address % mmap.PAGESIZE:
-            raise ValueError("HiSparse node host mmap must be page aligned")
+            raise ValueError("HiSparse shared host mmap must be page aligned")
         register = self._lib.aclrtHostRegisterV2
         register.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
         register.restype = ctypes.c_int
@@ -252,12 +248,14 @@ class MappedHostTensor:
         get_pointer.restype = ctypes.c_int
         status = register(self.host_address, self.nbytes, _ACL_HOST_REG_MAPPED | _ACL_HOST_REG_PINNED)
         if status:
-            raise RuntimeError(f"aclrtHostRegisterV2(PINNED|MAPPED) for HiSparse node host mmap failed: {status}")
+            raise RuntimeError(f"aclrtHostRegisterV2(PINNED|MAPPED) for HiSparse shared host mmap failed: {status}")
         mapped = ctypes.c_void_p()
         try:
             status = get_pointer(self.host_address, ctypes.byref(mapped), 0)
-            if status or not mapped.value:
-                raise RuntimeError(f"aclrtHostGetDevicePointer for HiSparse node host mmap failed: {status}")
+            if status:
+                raise RuntimeError(f"aclrtHostGetDevicePointer for HiSparse shared host mmap failed: {status}")
+            if not mapped.value:
+                raise RuntimeError("aclrtHostGetDevicePointer returned a null device pointer for HiSparse")
             return mapped.value
         except BaseException:
             self.close()
@@ -431,7 +429,7 @@ def install() -> None:
 
     @wraps(original)
     def allocate(pool, size):
-        if getattr(pool.kv_cache_config, "hisparse_dp_pool_dir", None) is not None:
+        if getattr(pool.kv_cache_config, "hisparse_host_pool_session", None) is not None:
             # Core opens the same file in every process and asks this backend
             # to register that worker's own address. MemFabric owns a different pool.
             return original(pool, size)

@@ -1,0 +1,8 @@
+pr: 2
+entries:
+  - category: feature
+    text: >-
+      HiSparse can now share a single host KV budget across local data-parallel
+      replicas on Ascend devices with native ACL mapping and DMA pinning.
+      Set dp_shared_host_pool_gib on the standalone HiSparseConnector with a
+      matching vLLM Core build.

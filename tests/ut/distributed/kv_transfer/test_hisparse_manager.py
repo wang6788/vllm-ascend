@@ -284,37 +284,47 @@ def test_manager_backend_check_preserves_all_core_worker_entries(monkeypatch, co
 def test_hisparse_pd_requires_hisparse_before_mooncake(config):
     config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
     with pytest.raises(ValueError, match="must precede MooncakeConnectorV2"):
-        host_pool.validate_hisparse_pd_order(config)
+        host_pool.validate_hisparse_transfer_config(config)
 
 
-def test_node_pool_rejects_memfabric(config):
+def test_dp_shared_pool_rejects_memfabric(config):
     transfer = config.kv_transfer_config
     transfer.kv_connector = "HiSparseConnector"
-    transfer.kv_connector_extra_config = {"node_host_pool_gib": 1, "transfer_backend": "memfabric"}
+    transfer.kv_connector_extra_config = {"dp_shared_host_pool_gib": 1, "transfer_backend": "memfabric"}
     with pytest.raises(ValueError, match="native ACL"):
-        host_pool.validate_hisparse_pd_order(config)
+        host_pool.validate_hisparse_transfer_config(config)
+
+
+def test_dp_shared_pool_rejects_nested_connector(config):
+    child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
+    child["kv_connector_extra_config"] = {"dp_shared_host_pool_gib": 1}
+    with pytest.raises(ValueError, match="standalone HiSparseConnector"):
+        host_pool.validate_hisparse_transfer_config(config)
+
+
+def test_native_mapping_rejects_memfabric_pointer():
+    with pytest.raises(ValueError, match="MemFabric device pointer"):
+        host_pool.MappedHostTensor(torch.empty(1), memfabric_device_ptr=4096, pin_shared_mmap=True)
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_node_pool_uses_core_shared_backing(monkeypatch, core_hisparse_backend, tp_size):
+def test_dp_shared_pool_uses_core_shared_backing(monkeypatch, core_hisparse_backend, tp_size):
     from vllm.v1.hisparse import runtime
 
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
-    if not hasattr(runtime, "open_hisparse_dp_host_region"):
-        pytest.skip("requires vLLM Core with the node host pool")
     region = NS(base_tensor=torch.empty(64, dtype=torch.int8))
     backend = AscendHiSparseBackend()
     register = Mock(return_value=True)
-    monkeypatch.setattr(backend, "pin_node_host_tensor", register)
+    monkeypatch.setattr(backend, "pin_shared_host_region", register)
     monkeypatch.setattr(core_hisparse_backend, "get_hisparse_backend", lambda: backend)
     monkeypatch.setattr(runtime, "get_hisparse_backend", lambda: backend)
-    monkeypatch.setattr(runtime, "open_hisparse_dp_host_region", lambda config: region)
+    monkeypatch.setattr(runtime.HiSparseHostPool, "_open_shared_host_region", lambda self: region)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     host_pool.install()
     config = NS(
-        hisparse_dp_pool_dir="/dev/shm/session",
+        hisparse_host_pool_session=NS(directory="/dev/shm/session", dp_rank=0, dp_size=2),
         hisparse_shared_host_pool=True,
         kv_cache_tensors=[],
         hisparse_host_num_blocks=2,
@@ -329,8 +339,8 @@ def test_node_pool_uses_core_shared_backing(monkeypatch, core_hisparse_backend, 
     register.assert_called_once_with(region.base_tensor)
 
 
-@pytest.mark.parametrize("fail_at", [None, "register", "device_pointer", "kernel"])
-def test_node_pool_registers_dma_and_resolver_mapping(monkeypatch, fail_at):
+@pytest.mark.parametrize("fail_at", [None, "register", "device_pointer", "null_pointer", "unsupported"])
+def test_dp_shared_pool_registers_dma_and_resolver_mapping(monkeypatch, fail_at):
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
     def set_result(output, pointer_type, value):
@@ -338,17 +348,20 @@ def test_node_pool_registers_dma_and_resolver_mapping(monkeypatch, fail_at):
         return 0
 
     lib = NS(
-        aclrtHostMemMapCapabilities=Mock(side_effect=lambda dev, kind, output: set_result(output, ctypes.c_int, 1)),
+        aclrtHostMemMapCapabilities=Mock(
+            side_effect=lambda dev, kind, output: set_result(output, ctypes.c_int, int(fail_at != "unsupported"))
+        ),
         aclrtHostRegisterV2=Mock(return_value=7 if fail_at == "register" else 0),
         aclrtHostGetDevicePointer=Mock(
-            side_effect=lambda addr, output, flags: set_result(output, ctypes.c_void_p, 0x3000)
-            if fail_at != "device_pointer"
-            else 9
+            side_effect=lambda addr, output, flags: (
+                set_result(output, ctypes.c_void_p, 0 if fail_at == "null_pointer" else 0x3000)
+                if fail_at != "device_pointer"
+                else 9
+            )
         ),
         aclrtHostUnregister=Mock(return_value=0),
     )
     monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: lib)
-    monkeypatch.setattr(host_pool.platform, "release", lambda: "5.10.0" if fail_at == "kernel" else "6.6.1")
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
     device = torch.device
     monkeypatch.setattr(torch, "device", lambda *args: device("cpu"))
@@ -357,18 +370,19 @@ def test_node_pool_registers_dma_and_resolver_mapping(monkeypatch, fail_at):
         tensor = torch.frombuffer(backing, dtype=torch.int8)
         addr = tensor.data_ptr()
         if fail_at:
-            with pytest.raises(RuntimeError, match="node_host_pool_gib requires native ACL"):
-                backend.pin_node_host_tensor(tensor)
-            if fail_at == "device_pointer":
+            with pytest.raises(RuntimeError, match="dp_shared_host_pool_gib requires native ACL"):
+                backend.pin_shared_host_region(tensor)
+            assert not hasattr(tensor, "_hisparse_registration")
+            if fail_at in ("device_pointer", "null_pointer"):
                 lib.aclrtHostUnregister.assert_called_once_with(addr)
             else:
                 lib.aclrtHostUnregister.assert_not_called()
         else:
-            assert backend.pin_node_host_tensor(tensor)
+            assert backend.pin_shared_host_region(tensor)
             assert tensor._hisparse_registration.address_of(tensor[17:]) == 0x3011
             backend.unpin_tensor(tensor)
             lib.aclrtHostUnregister.assert_called_once_with(addr)
-        if fail_at == "kernel":
+        if fail_at == "unsupported":
             lib.aclrtHostRegisterV2.assert_not_called()
         else:
             lib.aclrtHostRegisterV2.assert_called_once_with(addr, mmap.PAGESIZE, 0x10000002)

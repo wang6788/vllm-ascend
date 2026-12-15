@@ -20,7 +20,7 @@ def _dma_worker(rank, path, barrier):
     backend.check_available()
     page = mmap.PAGESIZE
     pool = torch.from_file(path, shared=True, size=2 * page, dtype=torch.int8)
-    backend.pin_node_host_tensor(pool)
+    backend.pin_shared_host_region(pool)
     try:
         # Both processes have a real local HVA and independently obtained DVA.
         local = pool.narrow(0, rank * page, page)
