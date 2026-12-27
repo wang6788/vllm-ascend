@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse.indexer_pool import PackedIndexerGroup
 from vllm_ascend.hisparse.layout import C8_INDEXER_PAGE_SIZE, HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
@@ -118,12 +119,18 @@ def prepare_hisparse_cache_views(
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     indexer_specs = get_hisparse_indexer_specs(kv_cache_config)
     spans = {}
-    if any(s.cache_sparse_li_c8 and s.block_size > C8_INDEXER_PAGE_SIZE for s in indexer_specs.values()):
+    packed = {
+        name: group.blocks_per_slab
+        for group in kv_cache_config.kv_cache_groups
+        if isinstance(group, PackedIndexerGroup)
+        for name in group.layer_names
+    }
+    if packed:
         # TODO: Drop the plain dict fallback after vLLM 0.35 support ends.
         # Newer versions publish view geometry through KVCacheViews.
         if hasattr(kv_caches, "memory"):
             spans = kv_caches.memory.layer_spans.copy()
-        _split_indexer_pages(kv_cache_config, prepared_caches, indexer_specs, spans)
+        _split_indexer_pages(kv_cache_config, prepared_caches, indexer_specs, spans, packed)
     _bind_indexer_views(prepared_caches, indexer_specs, forward_context)
     kv_caches.update(prepared_caches)
     if spans and hasattr(kv_caches, "memory") and hasattr(kv_caches, "kernel_block_sizes"):
@@ -248,26 +255,19 @@ def _split_indexer_pages(
     caches: dict[str, Any],
     specs: dict[str, AscendSFAIndexerCacheSpec],
     spans: dict,
+    packed: dict[str, int],
 ) -> None:
-    """View the shared slab as [manager block, kernel page, layer, H, N, C].
-
-    Core expands block IDs to block * pages + page. Give each kernel page
-    the same fraction of the stride, including padding, so the existing C8
-    writer and attention kernels can use the expanded IDs directly.
-    """
+    """Expose each slab as consecutive native pages addressed by the Indexer table."""
     for tensor in config.kv_cache_tensors:
         first = tensor.layers[0]
-        spec = specs.get(first)
-        if spec is None or not spec.cache_sparse_li_c8 or spec.block_size == C8_INDEXER_PAGE_SIZE:
+        if first not in packed:
             continue
-        pages, remainder = divmod(spec.block_size, C8_INDEXER_PAGE_SIZE)
-        if remainder or not pages:
-            raise ValueError("Invalid packed HiSparse Indexer block size.")
-        native = spec.copy_with_new_block_size(C8_INDEXER_PAGE_SIZE)
+        pages = packed[first]
+        native = specs[first]
         page_stride, remainder = divmod(tensor.block_stride, pages)
         if (
             remainder
-            or tensor.block_stride % spec.get_block_stride_alignment()
+            or tensor.block_stride % native.get_block_stride_alignment()
             or page_stride < len(tensor.layers) * native.page_size_bytes
         ):
             raise ValueError("Invalid packed HiSparse Indexer block stride.")
@@ -279,7 +279,6 @@ def _split_indexer_pages(
         )
         for i, (name, view) in enumerate(zip(tensor.layers, views, strict=True)):
             caches[name] = view
-            specs[name] = native
             if name in spans:
                 (span,) = spans[name]
                 start = tensor.offset + i * descriptor.layer_stride

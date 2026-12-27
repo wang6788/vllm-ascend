@@ -3,4 +3,5 @@ entries:
   - category: performance
     text: >-
       On hybrid SFA models such as Kimi K3.1, HiSparse can reduce KV cache
-      padding by packing multiple C8 Indexer pages into one device block.
+      padding by packing multiple C8 Indexer pages into one device block
+      while keeping the native 128-token block size.

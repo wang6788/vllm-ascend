@@ -163,7 +163,8 @@ def test_hybrid_ascendstore_admission_replaces_resident_and_keeps_native_indexer
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
     assert (store_source, store_hot, store_recurrent) == (source, hot, recurrent)
     assert store_indexer.layer_names == indexer.layer_names
-    assert store_indexer.block_size == state.block_size < indexer.block_size
+    assert store_indexer.block_size == state.block_size == indexer.block_size
+    assert indexer.page_size_bytes > store_indexer.page_size_bytes
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
@@ -386,3 +387,105 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+def _packed_indexer(slab_budget):
+    from vllm.v1.core.block_pool import BlockPool
+
+    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
+
+    register_all_kvcache_specs(None)
+    runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131072, torch.float8_e4m3fn)
+    _, indexer, *others = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    reserved = sum(g.max_allocated_blocks_per_request(runtime) for g in others)
+    # 69 recurrent groups, three 8-page chunks with two pinned tail pages each, and three Hot groups.
+    assert indexer.manager_config.params.other_blocks == reserved == 69 * 2 + 3 * (8 + 2) + 3 * 32
+    assert indexer.blocks_per_slab == 2
+    device = BlockPool(1 + reserved + slab_budget, True, 128)
+    return indexer.manager_cls(
+        kv_cache_group=indexer,
+        block_pool=device,
+        enable_caching=True,
+        kv_cache_group_id=1,
+        scheduler_block_size=128,
+        needs_kv_cache_zeroing=True,
+    )
+
+
+@pytest.mark.parametrize(("slab_budget", "expected_hit", "expected_cost"), [(2, 0, 2), (3, 384, 3)])
+def test_packed_indexer_branch_admission(slab_budget, expected_hit, expected_cost):
+    manager = _packed_indexer(slab_budget)
+    pool = manager.block_pool
+    device = pool.device
+    # Physically occupy the other groups' budget too. An extra slab cannot
+    # be borrowed from KDA/Resident/Hot when only two are available.
+    others = device.get_new_blocks(manager.manager_config.params.other_blocks)
+    pages = manager.allocate_new_blocks("a", 512, 512)
+    assert len(manager.take_new_block_ids()) == 2
+    request = Request("a", list(range(512)), SamplingParams(max_tokens=1), None, block_hashes=[b"a", b"b", b"c", b"d"])
+    pool.cache_full_blocks(request, pages, 0, 4, 128, 1)
+    device.free_blocks(manager.pop_blocks_for_free("a"))
+    assert device.get_num_free_blocks() == slab_budget
+
+    # A divergent fourth page cannot overwrite page d. With space for
+    # three slabs the first three pages must still hit at native granularity.
+    (hits,), length = manager.find_longest_cache_hit(
+        [b"a", b"b", b"c", b"e"], 511, [1], pool, 128, manager.manager_config, 128, num_request_tokens=512
+    )
+    assert length == expected_hit
+    assert manager.get_num_blocks_to_allocate("b", 512, hits, length, length, 512) == expected_cost
+    manager.add_local_computed_blocks("b", hits, length, 0)
+    manager.allocate_new_blocks("b", 512, 512)
+    assert device.get_num_free_blocks() == slab_budget - expected_cost
+    assert len(manager.take_new_block_ids()) == (1 if length else 2)
+    if length:
+        assert manager.req_to_blocks["b"][3] is not pages[3]
+        assert pool.get_cached_block(b"d", [1]) == [pages[3]]
+    device.free_blocks(manager.pop_blocks_for_free("b"))
+    device.free_blocks(others)
+    assert device.reset_prefix_cache()
+    assert pool.get_cached_block(b"a", [1]) is None
+
+
+def test_packed_indexer_tail_shared_hit_and_delayed_free():
+    manager = _packed_indexer(3)
+    pool = manager.block_pool
+    device = pool.device
+    free = device.get_num_free_blocks()
+    (first,) = manager.allocate_new_blocks("a", 128, 128)
+    (slab,) = manager.take_new_block_ids()
+    assert first.block_id == 2 * slab
+    assert manager.get_num_blocks_to_allocate("a", 256, [], 128, 128, 256) == 0
+    (last,) = manager.allocate_new_blocks("a", 256, 256)
+    assert last.block_id == first.block_id + 1
+    assert not manager.take_new_block_ids()
+    request = Request("a", list(range(256)), SamplingParams(max_tokens=1), None, block_hashes=[b"a", b"b"])
+    pool.cache_full_blocks(request, [first, last], 0, 2, 128, 1)
+    assert manager.get_num_blocks_to_allocate("b", 128, [first], 128, 128, 128) == 0
+    manager.add_local_computed_blocks("b", [first], 128, 0)
+    held = manager.pop_blocks_for_free("a")
+    device.free_blocks(manager.pop_blocks_for_free("b"))
+    assert device.get_num_free_blocks() == free - 1
+    device.free_blocks(held)
+    assert device.get_num_free_blocks() == free
+    assert manager.get_num_blocks_to_allocate("c", 256, [first, last], 256, 256, 256) == 1
+    other = device.get_new_blocks(free)
+    assert pool.get_cached_block(b"a", [1]) is None
+    assert pool.get_cached_block(b"b", [1]) is None
+    device.free_blocks(other)
+
+
+def test_packed_indexer_can_shorten_a_fragmented_hit_to_one_page():
+    manager = _packed_indexer(3)
+    pool = manager.block_pool
+    # One cached page from each of two different slabs. Neither tail is
+    # writable. Two hit pages plus three new pages would cost four slabs.
+    pages = manager.allocate_new_blocks("a", 512, 512)
+    request = Request("a", list(range(256)), SamplingParams(max_tokens=1), None, block_hashes=[b"a", b"b"])
+    pool.cache_full_blocks(request, pages[::2], 0, 2, 128, 1)
+    pool.device.free_blocks(manager.pop_blocks_for_free("a"))
+    (hits,), length = manager.find_longest_cache_hit(
+        [b"a", b"b", b"c", b"d", b"e"], 639, [1], pool, 128, manager.manager_config, 128, num_request_tokens=640
+    )
+    assert length == 128 and hits == pages[:1]
+    assert manager.get_num_blocks_to_allocate("b", 640, hits, length, length, 640) == 3
