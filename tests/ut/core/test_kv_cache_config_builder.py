@@ -485,6 +485,37 @@ def test_hybrid_hisparse_scores_packed_indexer(dtype, state_bytes, max_len, apc,
         assert cost == baseline_cost
 
 
+@pytest.mark.parametrize("max_len", [131_072, 16_384])
+def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len):
+    runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, max_len, torch.float8_e4m3fn)
+    builder = AscendKVCacheConfigBuilder()
+    expected = builder.get_kv_cache_groups(runtime, inputs)
+    expected_cost = _max_memory_usage_bytes_from_groups(builder, runtime, expected)
+
+    # Core fits the hybrid attention and Mamba blocks to the kernel page
+    # before the engine updates the global block size.
+    runtime.cache_config.block_size = 1536
+    for name, layer in inputs.items():
+        if isinstance(layer.spec, AscendSFAIndexerCacheSpec):
+            initial = replace(layer.spec, block_size=runtime.cache_config.block_size)
+            inputs[name] = replace(layer, spec=initial.copy_with_new_block_size(128))
+    assert inputs["indexer.0"].spec.block_table_block_size == 1536
+
+    groups = builder.get_kv_cache_groups(runtime, inputs)
+    assert groups == expected
+    assert _max_memory_usage_bytes_from_groups(builder, runtime, groups) == expected_cost
+    indexer = groups[1]
+    for spec in indexer.kv_cache_specs.values():
+        assert spec.copy_with_new_block_size(128).block_table_block_size == indexer.block_size
+    assert runtime.cache_config.block_size == 1536
+
+    # DCP still needs the original span to construct the replicated table.
+    runtime.parallel_config.decode_context_parallel_size = 2
+    groups = builder.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
+    assert groups[1].block_size == 128
+    assert groups[1].kv_cache_specs["indexer.0"].block_table_block_size == 1536
+
+
 def test_hybrid_hisparse_prefix_match_unit_does_not_change_packing():
     runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131_072, torch.float8_e4m3fn)
     builder = AscendKVCacheConfigBuilder()

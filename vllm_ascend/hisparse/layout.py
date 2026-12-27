@@ -276,14 +276,14 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
 
 @dataclass(kw_only=True)
 class _HiSparseMambaGroup(KVCacheGroup):
-    """Size the decode checkpoint against the packed Indexer block."""
+    """Size the decode checkpoint against the candidate Indexer block."""
 
     indexer_block_size: int
 
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
         # TODO: Drop this override when Core sizes the decode hold from the
-        # scheduler block (vllm#70838). The global block size can still be the
-        # smaller Host page. Only the memory estimate needs the Indexer size.
+        # scheduler block (vllm#70838). The global size may still be the
+        # pre-HiSparse hybrid block or the native page, not this candidate.
         config = copy(vllm_config)
         config.cache_config = copy(vllm_config.cache_config)
         config.cache_config.block_size = self.indexer_block_size
@@ -317,7 +317,8 @@ def _can_pack_indexer(
         for _, entry in recurrent_buckets
     ):
         return False
-    # One homogeneous Core tensor can be viewed as [block, page, layer, ...].
+    # Only CP needs the original block_table_block_size. The local manager
+    # builds a fresh table from the selected group, even for a single page.
     specs = group.kv_cache_specs.values()
     spec = next(iter(specs))
     return (
@@ -326,7 +327,6 @@ def _can_pack_indexer(
         and spec.indexer_cp_size == 1
         and spec.sfa_dcp_replicated_indexer_size == 1
         and spec.tokens_per_state == 1
-        and spec.block_table_block_size in (None, group.block_size)
         and all(other == spec for other in specs)
     )
 
@@ -335,8 +335,8 @@ def _pack_indexer_group(group: KVCacheGroup, pages: int) -> KVCacheGroup:
     spec = next(iter(group.kv_cache_specs.values()))
     assert isinstance(spec, AscendSFAIndexerCacheSpec)
     block_size = group.block_size * pages
-    # As in Core's _fill_hisparse_groups, scale the manager block. On Ascend
-    # each kernel page spans all layers, so stride / pages must stay aligned.
+    # Replace the pre-HiSparse hybrid span retained by copy_with_new_block_size.
+    # Each kernel page spans all layers, so stride / pages must stay aligned.
     # mypy --follow-imports skip cannot see the inherited stride field.
     packed = replace(  # type: ignore[call-arg]
         spec.copy_with_new_block_size(block_size),
@@ -412,6 +412,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
         min_blocks = len(recurrent_buckets) + sum(g.max_allocated_blocks_per_request(vllm_config) for g in merged_pages)
 
     page_counts = count(1) if can_pack else (1,)
+    use_indexer_block_size = can_pack and vllm_config.cache_config.enable_prefix_caching
     best_cost = math.inf
     best_groups = None
     for pages in page_counts:
@@ -419,8 +420,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
         # Indexer payload is fixed, so this bound grows monotonically.
         if native_page_bytes * (max(native_pages, pages) + pages * min_blocks) >= best_cost:
             break
-        indexer = indexer_group if pages == 1 else _pack_indexer_group(indexer_group, pages)
-        packed_apc = pages > 1 and vllm_config.cache_config.enable_prefix_caching
+        indexer = _pack_indexer_group(indexer_group, pages) if can_pack else indexer_group
         alignment = math.lcm(
             other_alignment, *(s.get_block_stride_alignment() for s in indexer.kv_cache_specs.values())
         )
@@ -434,7 +434,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
                 break
             groups = [source_group, indexer]
             groups.extend(_repack_hisparse_page_groups(page_runs, page_entries, stride))
-            groups.extend(make_recurrent_groups(stride, indexer.block_size if packed_apc else None))
+            groups.extend(make_recurrent_groups(stride, indexer.block_size if use_indexer_block_size else None))
             cost = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
             if cost < best_cost:
                 best_cost, best_groups = cost, groups
