@@ -15,7 +15,7 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseDeviceManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -31,16 +31,10 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.35.0") else coordinator.device_managers
+    return coordinator.device_managers
 
 
 BLOCK_SIZE = 16
@@ -126,12 +120,7 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([cache])
-    else:
-        scheduler_config = replace(cache, kv_cache_tensors=[])
+    scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
         max_model_len=config.model_config.max_model_len,
@@ -328,7 +317,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
-    pending_imports = coordinator._pending_imports if vllm_version_is("0.35.0") else coordinator._pending_import_tokens
+    pending_imports = coordinator._pending_import_tokens
     device_free = manager.block_pool.get_num_free_blocks()
     host_free = host.block_pool.get_num_free_blocks()
     requests = [Request(req_id, list(range(4 * block)), SamplingParams(max_tokens=1), None) for req_id in ("a", "b")]
@@ -387,6 +376,52 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
+    from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
+
+    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
+
+    register_all_kvcache_specs(None)
+    runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131072, torch.float8_e4m3fn)
+    runtime.max_in_flight_tokens = 2048
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    config = KVCacheConfig(2048, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
+    block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
+    config.hash_block_size = hash_size
+    config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(config, runtime, block_size, hash_size)
+    manager = KVCacheManager(
+        config,
+        runtime.model_config.max_model_len,
+        block_size,
+        hash_size,
+        max_in_flight_tokens=runtime.max_in_flight_tokens,
+    )
+
+    coordinator = get_hisparse_coordinator(manager)
+
+    def request(req_id):
+        hashes = [i.to_bytes(4, "big") for i in range(4096 // hash_size)]
+        return Request(req_id, list(range(4096)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
+
+    # Replay the 2048-token scheduler budget. Ascend KDA only emits state
+    # at chunk ends, so there is no checkpoint at the 256-token grid's 3840.
+    first = request("first")
+    for chunk in (2048, 1920, 128):
+        manager.new_step_starts()
+        assert manager.allocate_slots(first, chunk) is not None
+        first.num_computed_tokens += chunk
+        coordinator.advance_scheduled([(first.request_id, first.num_computed_tokens)])
+        command = coordinator.build_transfer_command()
+        completed = {t.transfer_id: 1 for t in command.page_transfers}
+        coordinator.update_transfers(completed, completed)
+    manager.free(first)
+    manager.new_step_starts()
+    # Check before a second prefill can create the missing shared checkpoint.
+    _, hit, _ = manager.get_computed_blocks(request("second"))
+    assert hit == 3968
+    assert groups[1].blocks_per_slab == 2
 
 
 def _packed_indexer(slab_budget):

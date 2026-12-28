@@ -6,14 +6,22 @@ TODO: Remove this module when vllm-project/vllm#71224 provides per-group
 blocks_per_slab, allocation and admission. Keep the C8 views in binding.py.
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_utils import BlockHashList
+    from vllm.v1.kv_cache_interface import ManagerConfig
 
 
 class PackedIndexerGroup(KVCacheGroup):
@@ -71,7 +79,7 @@ class _IndexerPool(BlockPool):
     def get_new_blocks(self, num_blocks: int, last: KVCacheBlock | None = None) -> list[KVCacheBlock]:
         k = self.blocks_per_slab
         tail = min(self.tail_space(last), num_blocks)
-        fresh = self.device.get_new_blocks(cdiv(num_blocks - tail, k)) if num_blocks > tail else []
+        fresh = self.device.get_new_blocks(cdiv(num_blocks - tail, k))
         pages = []
         if last is not None and tail:
             start = last.block_id + 1
@@ -107,7 +115,7 @@ class IndexerManager(FullAttentionManager):
     @dataclass(frozen=True, slots=True)
     class Params(FullAttentionManager.Params):
         blocks_per_slab: int
-        other_blocks: int = 0
+        other_blocks: int
 
     supports_fine_grained_hash_lookup = False
     block_pool: _IndexerPool
@@ -118,23 +126,25 @@ class IndexerManager(FullAttentionManager):
         self._null_block = self.block_pool.null_block
 
     @classmethod
-    def max_allocated_blocks_per_request(cls, config, block_size, dcp_sharded, vllm_config):
+    def max_allocated_blocks_per_request(
+        cls, config: ManagerConfig, block_size: int, dcp_sharded: bool, vllm_config: VllmConfig
+    ) -> int:
         pages = super().max_allocated_blocks_per_request(config, block_size, dcp_sharded, vllm_config)
         return cdiv(pages, config.params.blocks_per_slab)
 
     @classmethod
     def find_longest_cache_hit(
         cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        block_size,
-        manager_config,
-        alignment_tokens,
-        dcp_world_size=1,
-        num_request_tokens=None,
-    ):
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: _IndexerPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         hits, length = super().find_longest_cache_hit(
             block_hashes,
             max_length,
@@ -147,8 +157,8 @@ class IndexerManager(FullAttentionManager):
             num_request_tokens,
         )
         # A fragmented prefix can cost more than recomputing it. As in
-        # SlabPool.fits(alone=True), exclude temporary pressure from other
-        # requests. Leave the other device groups their full planned budget.
+        # vLLM #71224, check whether this request fits on its own, leaving
+        # the other device groups their full planned budget.
         capacity = block_pool.device.num_gpu_blocks - 1 - manager_config.params.other_blocks
         total = cdiv(num_request_tokens or max_length + 1, block_size)
         if not length or total <= capacity:
