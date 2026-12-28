@@ -796,6 +796,8 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     AscendHiSparseBackend().validate_kv_cache_config(config)
     tensor = next(t for t in config.kv_cache_tensors if "indexer.0" in t.layers)
     assert tensor.block_stride == 410 * 1024
+    # Exercise both a nonzero offset in the block and a sliced pool base.
+    tensor = replace(tensor, offset=1024)
     device = KVCacheConfig(config.num_blocks, [tensor], [indexer])
     backing = torch.zeros(tensor.size + 256, dtype=torch.int8)
     caches = allocate_kv_cache(device, torch.device("cpu"), KVCacheLayout.BLHNC, allocate=lambda _: backing[256:])
@@ -830,15 +832,36 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
         assert key.shape == (15, 128, 1, 128)
         assert scale.shape == (15, 128, 1, 1)
         assert key.stride(0) == scale.stride(0) * scale.element_size() == 82 * 1024
-        start = i * native.page_size_bytes
+        start = tensor.offset + i * native.page_size_bytes
         assert key.data_ptr() == backing.data_ptr() + 256 + start
         assert scale.data_ptr() == key.data_ptr() + 128 * 128
         if hasattr(caches, "memory"):
             spans = caches.memory.layer_spans[name]
             assert [s.offset for s in spans] == [start + j * 82 * 1024 for j in range(5)]
             assert all(s.block_stride == tensor.block_stride and s.length == native.page_size_bytes for s in spans)
+            for j, span in enumerate(spans):
+                assert caches.memory.address(span) == key[j].data_ptr()
+                assert caches.memory.span_view(span, config.num_blocks)[2].data_ptr() == key[10 + j].data_ptr()
         key.view(torch.int8)[14].fill_(i + 1)
         scale[14].fill_(i + 1)
+    # A physical ID must select every key and scale page in that slab.
+    from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
+
+    for name in indexer.layer_names:
+        context[name].kv_cache = caches[name]
+    zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [group], [128], context, config.num_blocks)
+    actual = set()
+    for component in zeroer._zeroers:
+        addrs, strides, sizes = component._meta[:3]
+        for addr, stride, size in zip(addrs.tolist(), strides.tolist(), sizes.tolist(), strict=True):
+            actual.add((addr + 4 * stride, 4 * size))
+    expected = {
+        (page.data_ptr(), page.numel() * page.element_size())
+        for pair in caches.values()
+        for component in pair
+        for page in component[5:10]
+    }
+    assert actual == expected
     for view in prepare_kv_cache_copy_pages(list(caches.values()), config.num_blocks):
         view[1].copy_(view[2])
     for i, (key, scale) in enumerate(caches.values()):

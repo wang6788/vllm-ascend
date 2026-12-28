@@ -535,7 +535,8 @@ def test_packed_indexer_tail_shared_hit_and_delayed_free():
     device.free_blocks(other)
 
 
-def test_packed_indexer_can_shorten_a_fragmented_hit_to_one_page():
+@pytest.mark.parametrize(("alignment", "expected"), [(128, 128), (256, 0)])
+def test_packed_indexer_trims_fragmented_hits_at_aligned_boundaries(alignment, expected):
     manager = _packed_indexer(3)
     pool = manager.block_pool
     # One cached page from each of two different slabs. Neither tail is
@@ -545,10 +546,31 @@ def test_packed_indexer_can_shorten_a_fragmented_hit_to_one_page():
     pool.cache_full_blocks(request, pages[::2], 0, 2, 128, 1)
     pool.device.free_blocks(manager.pop_blocks_for_free("a"))
     (hits,), length = manager.find_longest_cache_hit(
-        [b"a", b"b", b"c", b"d", b"e"], 639, [1], pool, 128, manager.manager_config, 128, num_request_tokens=640
+        [b"a", b"b", b"c", b"d", b"e"], 639, [1], pool, 128, manager.manager_config, alignment, num_request_tokens=640
     )
-    assert length == 128 and hits == pages[:1]
+    assert length == expected and hits == pages[: expected // 128]
     assert manager.get_num_blocks_to_allocate("b", 640, hits, length, length, 640) == 3
+
+
+def test_packed_indexer_counts_only_reachable_hit_lengths():
+    manager = _packed_indexer(2)
+    pool = manager.block_pool
+    # A one-page hit would need three slabs, but it is not a legal hit
+    # at 256-token alignment. The complete pair fits in two slabs.
+    pages = manager.allocate_new_blocks("a", 256, 256)
+    request = Request("a", list(range(256)), SamplingParams(max_tokens=1), None, block_hashes=[b"a", b"b"])
+    pool.cache_full_blocks(request, pages, 0, 2, 128, 1)
+    pool.device.free_blocks(manager.pop_blocks_for_free("a"))
+    (hits,), length = manager.find_longest_cache_hit(
+        [b"a", b"b", b"c", b"d"], 511, [1], pool, 128, manager.manager_config, 256, num_request_tokens=512
+    )
+    assert length == 256 and hits == pages
+    assert manager.get_num_blocks_to_allocate("b", 512, hits, length, length, 512) == 2
+
+
+def test_packed_indexer_null_page_does_not_pin_a_slab():
+    manager = _packed_indexer(1)
+    assert manager.get_num_blocks_to_allocate("a", 128, [manager.block_pool.null_block], 128, 128, 128) == 0
 
 
 @pytest.mark.parametrize("k", [2, 3, 5])

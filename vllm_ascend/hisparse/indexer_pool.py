@@ -178,11 +178,17 @@ class IndexerManager(FullAttentionManager):
         (pages,) = hits
         slabs = set()
         k = block_pool.blocks_per_slab
-        for i, page in enumerate(pages):
+        last_fit = 0
+        for count, page in enumerate(pages, start=1):
             slabs.add(page.block_id // k)
-            remaining = max(0, total - i - 1 - block_pool.tail_space(page))
+            # Core can only trim a hit to an aligned prefix. A partial
+            # prefix may cost more slabs than the next aligned one.
+            if count * block_size % alignment_tokens:
+                continue
+            remaining = max(0, total - count - block_pool.tail_space(page))
             if len(slabs) + cdiv(remaining, k) > capacity:
-                return (pages[:i],), i * block_size
+                return (pages[:last_fit],), last_fit * block_size
+            last_fit = count
         return hits, length
 
     def get_num_blocks_to_allocate(
@@ -204,7 +210,11 @@ class IndexerManager(FullAttentionManager):
         new = cdiv(num_tokens, self.block_size) - len(blocks)
         if new <= 0 and not new_computed_blocks:
             return 0
-        idle = {b.block_id // k for b in new_computed_blocks if not pool.device.blocks[b.block_id // k].ref_cnt}
+        idle = {
+            b.block_id // k
+            for b in new_computed_blocks
+            if not b.is_null and not pool.device.blocks[b.block_id // k].ref_cnt
+        }
         tail = pool.tail_space(blocks[-1]) if blocks else 0
         return len(idle) + cdiv(max(0, new - tail), k)
 
