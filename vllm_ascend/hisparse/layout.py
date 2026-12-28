@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import replace
-from itertools import count, groupby
+from itertools import groupby
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -350,23 +350,28 @@ def _can_pack_indexer(
     )
 
 
-def _pack_indexer_group(group: KVCacheGroup, pages: int) -> KVCacheGroup:
+def _pack_indexer_group(group: KVCacheGroup, block_stride: int, other_blocks: int) -> KVCacheGroup:
+    """Fit equally spaced native pages in the existing device block."""
     spec = next(iter(group.kv_cache_specs.values()))
     assert isinstance(spec, AscendSFAIndexerCacheSpec)
-    # Discard the pre-HiSparse hybrid span. The local table contains one
-    # ID per native page. The physical stride has to align every page.
+    # Binding splits the block into equal strides. Each must preserve the
+    # native alignment, even when the payload would fit more pages.
+    alignment = spec.get_block_stride_alignment()
+    pages = next(n for n in range(block_stride // group.page_size_bytes, 0, -1) if block_stride % (n * alignment) == 0)
+
+    # Discard the pre-HiSparse hybrid span even for a single local page.
     # mypy --follow-imports skip cannot see the inherited stride field.
     packed = replace(  # type: ignore[call-arg]
         spec,
         block_table_block_size=group.block_size,
-        block_stride_alignment=spec.get_block_stride_alignment() * pages,
+        block_stride_alignment=alignment * pages,
     )
     specs = dict.fromkeys(group.layer_names, packed)
     if pages == 1:
         return replace(group, kv_cache_specs=specs)
     return PackedIndexerGroup(
         kv_cache_specs=specs,
-        manager_config=IndexerManager.config(blocks_per_slab=pages),
+        manager_config=IndexerManager.config(blocks_per_slab=pages, other_blocks=other_blocks),
         block_size=group.block_size,
         dcp_sharded=group.dcp_sharded,
         enable_kv_transfer=group.enable_kv_transfer,
@@ -375,7 +380,7 @@ def _pack_indexer_group(group: KVCacheGroup, pages: int) -> KVCacheGroup:
 
 
 def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
-    """Choose the Indexer page count and grouping that minimize device memory.
+    """Plan with one native Indexer page, then fit extra pages in the chosen stride.
 
     The layers mapping contains KVCacheLayerConfig values.
     """
@@ -419,59 +424,41 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     }
     page_runs = _get_hisparse_page_runs(source_group, page_entries)
     recurrent_page_counts = [(size, len(names)) for (size, _), names in recurrent_buckets.items()]
-    other_specs = [entry.spec for entry in page_entries.values()]
-    other_specs.extend(entry.spec for _, entry in recurrent_buckets)
-    other_alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in other_specs))
-    builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
+    device_specs = list(indexer_group.kv_cache_specs.values())
+    device_specs.extend(entry.spec for entry in page_entries.values())
+    device_specs.extend(entry.spec for _, entry in recurrent_buckets)
+    alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in device_specs))
+    candidate_strides = _get_candidate_block_strides(
+        indexer_group.page_size_bytes, page_runs, recurrent_page_counts, alignment
+    )
 
-    native_page_bytes = indexer_group.page_size_bytes
-    native_pages = indexer_group.max_allocated_blocks_per_request(vllm_config)
+    def make_candidate_groups(block_stride: int, *, use_local_budget: bool = False):
+        resident_group = _LocalResidentGroup if use_local_budget else KVCacheGroup
+        state_group = (
+            _HiSparseMambaGroup if use_local_budget and vllm_config.cache_config.enable_prefix_caching else KVCacheGroup
+        )
+        packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, resident_group)
+        return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride, state_group)]
+
+    # Keep the original single-page search and prefer the smaller stride on ties.
+    # Widening the pool for extra Indexer pages can increase recurrent padding
+    # and trigger early Hot allocation under concurrency.
+    builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
+    best_stride = min(
+        sorted(candidate_strides),
+        key=lambda stride: kv_cache_planning._max_memory_usage_bytes_from_groups(
+            builder, vllm_config, make_candidate_groups(stride)
+        ),
+    )
     can_pack = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
         vllm_config, indexer_group, recurrent_buckets
     )
-    resident_group = _LocalResidentGroup if can_pack else KVCacheGroup
-    min_blocks = 0
+    # Apply local admission bounds only after choosing the single-page grouping.
+    groups = make_candidate_groups(best_stride, use_local_budget=can_pack)
     if can_pack:
-        # Even with an unlimited stride each run needs its page groups and
-        # each recurrent bucket needs at least one device block.
-        full_stride = sum(unit.size_bytes for run in page_runs for unit in run)
-        merged_pages = _repack_hisparse_page_groups(page_runs, page_entries, full_stride, resident_group)
-        min_blocks = len(recurrent_buckets) + sum(g.max_allocated_blocks_per_request(vllm_config) for g in merged_pages)
-
-    page_counts = count(1) if can_pack else (1,)
-    state_group = _HiSparseMambaGroup if can_pack and vllm_config.cache_config.enable_prefix_caching else KVCacheGroup
-    best_cost = math.inf
-    best_groups = None
-    for pages in page_counts:
-        # A stride must fit 'pages' native pages. Across all blocks the
-        # Indexer payload is fixed, so this bound grows monotonically.
-        if native_page_bytes * (max(native_pages, pages) + pages * min_blocks) >= best_cost:
-            break
-        indexer = _pack_indexer_group(indexer_group, pages) if can_pack else indexer_group
-        alignment = math.lcm(
-            other_alignment, *(s.get_block_stride_alignment() for s in indexer.kv_cache_specs.values())
-        )
-        strides = _get_candidate_block_strides(indexer.page_size_bytes, page_runs, recurrent_page_counts, alignment)
-        min_request_blocks = cdiv(native_pages, pages) + min_blocks
-        # Preserve the single-page layout on ties, then prefer smaller strides.
-        for stride in sorted(strides):
-            # A grouping that Core fits in a smaller stride was already
-            # considered at that stride (or with fewer groups).
-            if stride * min_request_blocks >= best_cost:
-                break
-            groups = [source_group, indexer]
-            groups.extend(_repack_hisparse_page_groups(page_runs, page_entries, stride, resident_group))
-            groups.extend(make_recurrent_groups(stride, state_group))
-            cost = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
-            if cost < best_cost:
-                best_cost, best_groups = cost, groups
-    assert best_groups is not None
-    indexer = best_groups[1]
-    if isinstance(indexer, PackedIndexerGroup):
-        # The host has its own budget. Use the same per-group bounds as Core
-        # to decide whether a fragmented prefix fits with the device to itself.
-        other_blocks = sum(g.max_allocated_blocks_per_request(vllm_config) for g in best_groups[2:])
-        best_groups[1] = replace(
-            indexer, manager_config=indexer.manager_config.replace_params(other_blocks=other_blocks)
-        )
-    return best_groups
+        # A candidate is a packing limit. Core computes the actual aligned
+        # stride from the selected groups, excluding the separate Host pool.
+        block_stride = kv_cache_planning._pool_bytes_per_block(vllm_config, groups)
+        other_blocks = sum(g.max_allocated_blocks_per_request(vllm_config) for g in groups[2:])
+        groups[1] = _pack_indexer_group(indexer_group, block_stride, other_blocks)
+    return groups

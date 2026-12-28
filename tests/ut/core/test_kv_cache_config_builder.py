@@ -434,22 +434,25 @@ def _hybrid_c8_inputs(num_layers, num_states, state_bytes, max_len, dtype, *, ap
 
 
 @pytest.mark.parametrize(
-    "dtype, state_bytes, max_len, apc, pages, stride_kib",
+    "dtype, state_bytes, max_len, apc, in_flight, pages, stride_kib",
     [
-        (torch.int8, 407_040, 131_072, False, 1, 410),
-        # Including pinned tails, 282 * 2050 KiB beats 707 * 820 KiB.
-        (torch.float8_e4m3fn, 814_080, 131_072, False, 5, 2050),
-        (torch.int8, 407_040, 131_072, True, 1, 410),
-        (torch.float8_e4m3fn, 814_080, 131_072, True, 2, 820),
-        (torch.float8_e4m3fn, 814_080, 1_048_576, True, 8, 3198),
-        # Native blocks keep the KDA state budget unchanged even at 16K.
-        (torch.float8_e4m3fn, 814_080, 16_384, True, 2, 820),
-        # A partially used fifth page still needs a whole final slab.
-        (torch.float8_e4m3fn, 814_080, 131_328, False, 5, 2050),
+        (torch.int8, 407_040, 131_072, False, 1024, 1, 410),
+        (torch.float8_e4m3fn, 814_080, 131_072, False, 1024, 2, 820),
+        (torch.int8, 407_040, 131_072, True, 1024, 1, 410),
+        (torch.float8_e4m3fn, 814_080, 131_072, True, 1024, 2, 820),
+        # Two in-flight batches of 8192 tokens used to widen the pool to 2050 KiB.
+        (torch.float8_e4m3fn, 814_080, 131_072, True, 16_384, 2, 820),
+        (torch.float8_e4m3fn, 814_080, 1_048_576, True, 1024, 2, 820),
+        (torch.float8_e4m3fn, 814_080, 16_384, True, 1024, 2, 820),
+        # A larger recurrent state leaves room for three pages, including a partial final slab.
+        (torch.float8_e4m3fn, 1200 * 1024, 131_072, True, 1024, 3, 1230),
     ],
 )
-def test_hybrid_hisparse_scores_packed_indexer(dtype, state_bytes, max_len, apc, pages, stride_kib):
+def test_hybrid_hisparse_packs_indexer_in_existing_stride(
+    dtype, state_bytes, max_len, apc, in_flight, pages, stride_kib
+):
     runtime, inputs = _hybrid_c8_inputs(24, 69, state_bytes, max_len, dtype, apc=apc)
+    runtime.max_in_flight_tokens = in_flight
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, inputs)
     indexer = groups[1]
@@ -478,14 +481,31 @@ def test_hybrid_hisparse_scores_packed_indexer(dtype, state_bytes, max_len, apc,
     runtime.kv_transfer_config = None
     baseline = builder.get_kv_cache_groups(runtime, inputs)
     assert baseline[1].block_size == runtime.cache_config.mamba_block_size == 128
+    assert _get_kv_cache_bytes_per_block(baseline[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
+    assert [g.layer_names for g in groups] == [g.layer_names for g in baseline]
     baseline_cost = _max_memory_usage_bytes_from_groups(builder, runtime, baseline)
     if pages > 1:
+        assert indexer.blocks_per_slab == pages
+        assert indexer.manager_config.params.other_blocks == sum(
+            g.max_allocated_blocks_per_request(runtime) for g in groups[2:]
+        )
         assert cost < baseline_cost
     else:
         # Both candidates keep the same single-page layout. Only the local
         # connector budgets the pinned Resident tail during chunked prefill.
-        assert [g.layer_names for g in groups] == [g.layer_names for g in baseline]
         assert cost == baseline_cost + 5 * 2 * stride_kib * 1024
+
+
+def test_hybrid_hisparse_preserves_indexer_alignment_without_widening_stride():
+    runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131_072, torch.float8_e4m3fn)
+    # Two 396 KiB pages fit, but the second would start at 410 KiB,
+    # which violates the requested 4 KiB alignment.
+    for name, layer in inputs.items():
+        if isinstance(layer.spec, AscendSFAIndexerCacheSpec):
+            inputs[name] = replace(layer, spec=replace(layer.spec, block_stride_alignment=4096))
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    assert groups[1].manager_cls is FullAttentionManager
+    assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == 820 * 1024
 
 
 @pytest.mark.parametrize("max_len", [131_072, 16_384])
@@ -559,16 +579,16 @@ def test_hybrid_hisparse_dense_retention_keeps_native_state_budget():
 def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, dtype):
     from vllm.v1.hisparse import layout as hisparse_layout
 
-    # Five pages at 410 KiB fit two states per block. Keeping the original
-    # 328 KiB stride would miss both the fifth page and the second state.
-    runtime, inputs = _hybrid_c8_inputs(4, 32, 197 * 1024, 4096, dtype, apc=False)
+    # Two states set the stride to 410 KiB. Six pages fit in bytes, but
+    # only five can divide the stride into equal, aligned kernel pages.
+    runtime, inputs = _hybrid_c8_inputs(4, 64, 197 * 1024, 4096, dtype, apc=False)
     monkeypatch.setattr(hisparse_layout, "use_shared_hisparse_host_pool", lambda _: False)
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, inputs)
     indexer = groups[1]
     assert indexer.block_size == 128
     assert indexer.blocks_per_slab == 5
-    assert [len(g.layer_names) for g in groups[4:]] == [2] * 16
+    assert [len(g.layer_names) for g in groups[4:]] == [2] * 32
     config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     AscendHiSparseBackend().validate_kv_cache_config(config)
     tensor = next(t for t in config.kv_cache_tensors if "indexer.0" in t.layers)
