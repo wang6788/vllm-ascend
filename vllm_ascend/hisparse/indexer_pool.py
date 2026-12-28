@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Local HiSparse Indexer pages backed by the shared device BlockPool.
 
-TODO: Remove this module when vllm-project/vllm#71224 provides per-group
-blocks_per_slab, allocation and admission. Keep the C8 views in binding.py.
+TODO: Switch to Core once per-group blocks_per_slab covers admission,
+prefix reuse, eviction and zeroing (vllm-project/vllm#71224). Keep the C8
+views in binding.py and verify them against Core's block ID mapping.
 """
 
 from __future__ import annotations
@@ -13,38 +14,41 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_utils import BlockHashList
     from vllm.v1.kv_cache_interface import ManagerConfig
 
 
 class PackedIndexerGroup(KVCacheGroup):
-    """Reserve the physical width in Core's planner without resizing any spec."""
+    """Keep the logical page size. Binding splits the selected stride into native pages."""
 
     @property
     def blocks_per_slab(self) -> int:
         return self.manager_config.params.blocks_per_slab
 
-    @property
-    def page_size_bytes(self) -> int:
-        return super().page_size_bytes * self.blocks_per_slab
 
+class _IndexerPool(SharedEventQueueBlockPool):
+    """Page IDs within slab s start at s * k.
 
-class _IndexerPool(BlockPool):
-    """Only the device pool owns memory. Page IDs within slab s start at s * k."""
+    Core tracks logical references, hashes and reset eligibility here.
+    Only the device pool reports available physical capacity for admission.
+    """
 
     def __init__(self, device: BlockPool, blocks_per_slab: int):
         super().__init__(
             device.num_gpu_blocks * blocks_per_slab,
             device.enable_caching,
             device.hash_block_size,
+            enable_kv_cache_events=device.enable_kv_cache_events,
             num_hash_lookahead_tokens=device.num_hash_lookahead_tokens,
+            event_owner=device,
         )
         self.device = device
         self.blocks_per_slab = blocks_per_slab
@@ -62,14 +66,14 @@ class _IndexerPool(BlockPool):
         self.evict_blocks({page.block_id for page in self._pages(block.block_id) if page.block_hash is not None})
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        for page in blocks:
-            slab = self.device.blocks[page.block_id // self.blocks_per_slab]
-            if not page.is_null and slab.ref_cnt == 0:
-                self.device.touch([slab])
+        ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)
+        idle = [self.device.blocks[i] for i in ids if not self.device.blocks[i].ref_cnt]
+        if idle:
+            self.device.touch(idle)
         super().touch(blocks)
 
     def tail_space(self, last: KVCacheBlock | None) -> int:
-        if last is None:
+        if last is None or last.is_null:
             return 0
         slab, offset = divmod(last.block_id, self.blocks_per_slab)
         if self._issued[slab] != offset + 1:
@@ -97,16 +101,22 @@ class _IndexerPool(BlockPool):
         blocks = list(ordered_blocks)
         super().free_blocks(blocks, **kwargs)
         # Core can return several pages of the same slab in a single batch.
+        cached, uncached = [], []
         for slab in dict.fromkeys(b.block_id // self.blocks_per_slab for b in blocks if not b.is_null):
             pages = self._pages(slab)
             if any(page.ref_cnt for page in pages):
                 continue
             physical = self.device.blocks[slab]
             if any(page.block_hash is not None for page in pages):
-                self.device.unpin_blocks([physical], self._invalidate)
+                cached.append(physical)
             else:
                 del self._issued[slab]
-                self.device.free_blocks([physical])
+                uncached.append(physical)
+        if cached:
+            self.device.unpin_blocks(cached, self._invalidate)
+        if uncached:
+            # Core prepends uncached blocks. Preserve the previous per-slab order.
+            self.device.free_blocks(reversed(uncached))
 
 
 class IndexerManager(FullAttentionManager):

@@ -30,7 +30,13 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block_from_builder,
 )
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
+    HiSparseHotManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup, allocate_kv_cache
@@ -95,9 +101,7 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
-    runtime.parallel_config = SimpleNamespace(
-        decode_context_parallel_size=1, prefill_context_parallel_size=1, pipeline_parallel_size=1
-    )
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
     runtime.cache_config = SimpleNamespace(
         kv_cache_layout=layout,
         block_size=128,
@@ -207,8 +211,6 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager, HiSparseHotManager
-
     assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
         HiSparseHostManager,
         HiSparseDeviceManager,
@@ -458,6 +460,15 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     assert base_hot.manager_config.params.blocks_per_request == 32
     assert hot == replace(base_hot, manager_config=base_hot.manager_config.replace_params(blocks_per_request=48))
 
+    # Packing must reserve the enlarged Hot budget when admitting APC hits.
+    config, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131_072, torch.float8_e4m3fn)
+    baseline = builder.get_kv_cache_groups(config, inputs)[1]
+    config.speculative_config = runtime.speculative_config
+    packed = builder.get_kv_cache_groups(config, inputs)[1]
+    assert packed.blocks_per_slab == baseline.blocks_per_slab == 2
+    # All three Hot groups grow from 32 to 48 blocks.
+    assert packed.manager_config.params.other_blocks == baseline.manager_config.params.other_blocks + 3 * (48 - 32)
+
 
 @pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
 def test_hybrid_hisparse_rejects_draft_caches(method):
@@ -633,7 +644,7 @@ def test_hybrid_hisparse_packs_indexer_in_existing_stride(
     assert indexer.block_size == 128
     assert indexer.max_num_blocks_per_req(runtime) == (max_len + 127) // 128
     assert indexer.max_allocated_blocks_per_request(runtime) == (max_len + 128 * pages - 1) // (128 * pages)
-    assert indexer.page_size_bytes == pages * 24 * inputs["indexer.0"].spec.page_size_bytes
+    assert indexer.page_size_bytes == sum(spec.page_size_bytes for spec in indexer.kv_cache_specs.values())
     assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
     if apc:
         config = KVCacheConfig(1, [], groups)
@@ -643,6 +654,9 @@ def test_hybrid_hisparse_packs_indexer_in_existing_stride(
     assert runtime.cache_config.block_size == runtime.cache_config.mamba_block_size == 128
     for group in groups[2:]:
         assert group.block_size == 128
+        if group.manager_cls is HiSparseDeviceManager:
+            # Local Resident pages overlap the next chunk even with a single Indexer page.
+            assert group.max_allocated_blocks_per_request(runtime) == in_flight // 128 + 2
         if isinstance(next(iter(group.kv_cache_specs.values())), MambaSpec):
             assert group.manager_cls is MambaManager
             assert group.max_allocated_blocks_per_request(runtime) == 1 + apc
@@ -650,13 +664,24 @@ def test_hybrid_hisparse_packs_indexer_in_existing_stride(
                 assert spec == inputs[name].spec
 
     cost = _max_memory_usage_bytes_from_groups(builder, runtime, groups)
-    # Without the local connector, use the existing single-page grouping.
-    runtime.kv_transfer_config = None
+    # Core sizes Indexer offload by page_size_bytes per logical block.
+    runtime.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "HiSparseConnector"}, {"kv_connector": "OffloadingConnector"}]
+        },
+    )
     baseline = builder.get_kv_cache_groups(runtime, inputs)
+    assert baseline[1].manager_cls is FullAttentionManager
     assert baseline[1].block_size == runtime.cache_config.mamba_block_size == 128
     assert _get_kv_cache_bytes_per_block(baseline[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
     assert [g.layer_names for g in groups] == [g.layer_names for g in baseline]
     baseline_cost = _max_memory_usage_bytes_from_groups(builder, runtime, baseline)
+    # Remove the local tail adjustment when Core starts budgeting retained pages.
+    for group in baseline:
+        if group.manager_cls is HiSparseDeviceManager:
+            assert group.max_allocated_blocks_per_request(runtime) == in_flight // 128
     if pages > 1:
         assert indexer.blocks_per_slab == pages
         assert indexer.manager_config.params.other_blocks == sum(
@@ -664,27 +689,48 @@ def test_hybrid_hisparse_packs_indexer_in_existing_stride(
         )
         assert cost < baseline_cost
     else:
-        assert groups == baseline
-        assert cost == baseline_cost
+        assert indexer == baseline[1]
+        # Offload uses Core's unadjusted Resident window.
+        residents = sum(g.manager_cls is HiSparseDeviceManager for g in groups)
+        assert cost == baseline_cost + 2 * residents * stride_kib * 1024
 
 
 def test_hybrid_hisparse_preserves_indexer_alignment_without_widening_stride():
     runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131_072, torch.float8_e4m3fn)
+    runtime.cache_config.block_size = 1536
     # Two 396 KiB pages fit, but the second would start at 410 KiB,
     # which violates the requested 4 KiB alignment.
     for name, layer in inputs.items():
         if isinstance(layer.spec, AscendSFAIndexerCacheSpec):
-            inputs[name] = replace(layer, spec=replace(layer.spec, block_stride_alignment=4096))
+            inputs[name] = replace(
+                layer, spec=replace(layer.spec, block_stride_alignment=4096, block_table_block_size=1536)
+            )
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
     assert groups[1].manager_cls is FullAttentionManager
+    assert all(spec.block_table_block_size == 128 for spec in groups[1].kv_cache_specs.values())
+    assert groups[-1].max_allocated_blocks_per_request(runtime) == 2
     assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == 820 * 1024
 
 
-@pytest.mark.parametrize("max_len", [131_072, 16_384])
-def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len):
+@pytest.mark.parametrize(
+    "max_len, in_flight, stride_kib",
+    [
+        (131_072, 1024, 820),
+        (16_384, 1024, 820),
+        # A spurious Mamba decode hold would favor 820 KiB.
+        (16_384, 8192, 984),
+        # Omitting the two retained pages per Resident group would favor 820 KiB.
+        (19_456, 8192, 984),
+        # Scoring Indexer packing before choosing the stride would favor 984 KiB.
+        (24_576, 8192, 820),
+    ],
+)
+def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len, in_flight, stride_kib):
     runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, max_len, torch.float8_e4m3fn)
+    runtime.max_in_flight_tokens = in_flight
     builder = AscendKVCacheConfigBuilder()
     expected = builder.get_kv_cache_groups(runtime, inputs)
+    assert _get_kv_cache_bytes_per_block(expected[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
     expected_cost = _max_memory_usage_bytes_from_groups(builder, runtime, expected)
 
     # Core fits the hybrid attention and Mamba blocks to the kernel page
@@ -704,11 +750,9 @@ def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len):
         assert spec.copy_with_new_block_size(128).block_table_block_size == indexer.block_size
     assert runtime.cache_config.block_size == 1536
 
-    # DCP still needs the original span to construct the replicated table.
-    runtime.parallel_config.decode_context_parallel_size = 2
-    groups = builder.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
-    assert groups[1].block_size == 128
-    assert groups[1].kv_cache_specs["indexer.0"].block_table_block_size == 1536
+    # PCP consumes gathered slots in the same logical block table.
+    runtime.parallel_config.prefill_context_parallel_size = 2
+    assert builder.get_kv_cache_groups(runtime, inputs) == expected
 
 
 def test_hybrid_hisparse_prefix_match_unit_does_not_change_packing():

@@ -249,9 +249,20 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             alignment,
         )
 
+        # Local Resident and recurrent budgets apply even if only one Indexer page fits.
+        can_pack = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
+            vllm_config, indexer_group, recurrent_buckets
+        )
+        resident_cls = _LocalResidentGroup if can_pack else KVCacheGroup
+        state_cls: type[KVCacheGroup] = KVCacheGroup
+        scoring_config = vllm_config
+        if can_pack and vllm_config.cache_config.enable_prefix_caching:
+            state_cls = _HiSparseMambaGroup
+            scoring_config = _with_native_block_size(vllm_config, indexer_group.block_size)
+
         def make_candidate_groups(block_stride: int):
-            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride)
-            return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride)]
+            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, resident_cls)
+            return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride, state_cls)]
 
         scoring_builder = builder or kv_cache_planning.DefaultKVCacheConfigBuilder()
         # Core scores actual device memory use. Sorting prefers the smaller
@@ -259,31 +270,28 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         groups = min(
             (make_candidate_groups(stride) for stride in sorted(candidate_strides)),
             key=lambda groups: kv_cache_planning._max_memory_usage_bytes_from_groups(
-                scoring_builder, vllm_config, groups
+                scoring_builder, scoring_config, groups
             ),
         )
-        if source_group.block_size != indexer_group.block_size or not _can_pack_indexer(
-            vllm_config, indexer_group, recurrent_buckets
-        ):
+        if not can_pack:
             return groups
 
         # Fill only the slack in the selected device stride. Widening it
         # can increase recurrent padding and force an early Hot allocation.
-        stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, vllm_config, groups)
+        stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
         spec = next(iter(indexer_specs))
         alignment = spec.get_block_stride_alignment()
         # Each native page must start at an aligned offset within the slab.
         pages = next(n for n in range(stride // indexer_group.page_size_bytes, 0, -1) if stride % (n * alignment) == 0)
-        if pages == 1:
-            return groups
-
-        # Use the same partitions with the local admission bounds. An APC
-        # hit must leave enough device blocks for all non-Indexer groups.
-        state_cls = _HiSparseMambaGroup if vllm_config.cache_config.enable_prefix_caching else KVCacheGroup
-        others = _repack_hisparse_page_groups(page_runs, page_entries, stride, _LocalResidentGroup)
-        others.extend(make_recurrent_groups(stride, state_cls))
-        other_blocks = sum(g.max_allocated_blocks_per_request(vllm_config) for g in others)
-        return [source_group, _pack_indexer_group(indexer_group, pages, other_blocks), *others]
+        if pages > 1:
+            # An APC hit must leave room for the other device groups in the selected layout.
+            other_blocks = sum(g.max_allocated_blocks_per_request(scoring_config) for g in groups[2:])
+            groups[1] = _pack_indexer_group(indexer_group, pages, other_blocks)
+        elif spec.block_table_block_size not in (None, indexer_group.block_size):
+            # Hybrid resizing can leave the old table span on a single native page too.
+            native = replace(spec, block_table_block_size=indexer_group.block_size)
+            groups[1] = replace(indexer_group, kv_cache_specs=dict.fromkeys(indexer_group.layer_names, native))
+        return groups
 
 
 class PooledSFAHiSparseLayout(HiSparseLayout):
@@ -492,60 +500,51 @@ def _repack_hisparse_page_groups(
     return groups
 
 
+def _with_native_block_size(vllm_config: VllmConfig, block_size: int) -> VllmConfig:
+    # TODO: Drop this workaround when Core sizes the decode hold from the
+    # scheduler block (vllm#70838). The global size may still be the
+    # pre-HiSparse hybrid block even after all groups use native pages.
+    if vllm_config.cache_config.block_size == block_size:
+        return vllm_config
+    config = copy(vllm_config)
+    config.cache_config = copy(vllm_config.cache_config)
+    config.cache_config.block_size = block_size
+    return config
+
+
 class _HiSparseMambaGroup(KVCacheGroup):
     """All local groups use the native page for checkpoint alignment."""
 
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
-        # TODO: Drop this override when Core sizes the decode hold from the
-        # scheduler block (vllm#70838). The global size may still be the
-        # pre-HiSparse hybrid block even after all groups use native pages.
-        config = copy(vllm_config)
-        config.cache_config = copy(vllm_config.cache_config)
-        config.cache_config.block_size = self.block_size
-        return super().max_allocated_blocks_per_request(config)
+        # Core can also score the selected groups with the original config.
+        return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
 
 
 def _can_pack_indexer(
     vllm_config: VllmConfig, group: KVCacheGroup, recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]]
 ) -> bool:
-    # Only the local HiSparse connector uses the shared slab without
-    # transferring individual Indexer layers or sharding their block tables.
     transfer = vllm_config.kv_transfer_config
-    parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
-    if (
-        transfer is None
-        or transfer.kv_connector != "HiSparseConnector"
-        or transfer.kv_connector_module_path
-        or parallel.decode_context_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or cache.get_resolved_kv_cache_layout() != KVCacheLayout.BLHNC
-        or group.block_size != 128
-        or group.manager_cls is not FullAttentionManager
-    ):
+    # TODO: Keep Indexer pages local until transfer supports blocks_per_slab.
+    # Core currently budgets offload for a whole slab per logical page.
+    if transfer is not None and transfer.connector_names() != ["HiSparseConnector"]:
         return False
-    # Only local, full-page hits use these IDs. External events, partial
-    # hits and speculative copies still address the global device pool.
-    events = getattr(vllm_config, "kv_events_config", None)
-    if (
-        (events is not None and events.enable_kv_cache_events)
-        or vllm_config.speculative_config is not None
-        or (cache.prefix_match_unit is not None and cache.prefix_match_unit < group.block_size)
-    ):
-        return False
+    # _HiSparseMambaGroup budgets checkpoints on the native page boundary.
     if cache.enable_prefix_caching and any(
         entry.manager_cls is not MambaManager or entry.spec.block_size != group.block_size
         for _, entry in recurrent_buckets
     ):
         return False
-    specs = group.kv_cache_specs.values()
-    spec = next(iter(specs))
+    # Replacing a FullAttentionManager subclass would discard its policy.
+    # _split_indexer_pages creates BLHNC views using the first layer's C8 spec.
+    specs = iter(group.kv_cache_specs.values())
+    spec = next(specs)
     return (
-        isinstance(spec, AscendSFAIndexerCacheSpec)
+        group.manager_cls is FullAttentionManager
+        and cache.get_resolved_kv_cache_layout() == KVCacheLayout.BLHNC
+        and isinstance(spec, AscendSFAIndexerCacheSpec)
         and spec.cache_sparse_li_c8
         and spec.indexer_cp_size == 1
-        and spec.sfa_dcp_replicated_indexer_size == 1
         and spec.tokens_per_state == 1
         and all(other == spec for other in specs)
     )

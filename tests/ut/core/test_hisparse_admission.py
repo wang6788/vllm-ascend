@@ -12,9 +12,12 @@ pytest.importorskip("vllm.v1.hisparse.coordinator")
 
 import torch
 from vllm.config.attention import HiSparseConfig
+from vllm.config.kv_events import KVEventsConfig
 from vllm.config.kv_transfer import KVTransferConfig
+from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseDeviceManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -146,6 +149,9 @@ def test_hybrid_ascendstore_admission_replaces_resident_and_keeps_native_indexer
 
     runtime.kv_transfer_config = _transfer_config(None)
     source, indexer, resident, hot, recurrent = builder.get_kv_cache_groups(runtime, inputs)
+    # Loading the same connector by module path does not change its KV access.
+    runtime.kv_transfer_config.kv_connector_module_path = "vllm_ascend.hisparse.connector"
+    assert builder.get_kv_cache_groups(runtime, inputs)[1] == indexer
     runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
     store_groups = builder.get_kv_cache_groups(runtime, inputs)
 
@@ -153,7 +159,7 @@ def test_hybrid_ascendstore_admission_replaces_resident_and_keeps_native_indexer
     assert (store_source, store_hot, store_recurrent) == (source, hot, recurrent)
     assert store_indexer.layer_names == indexer.layer_names
     assert store_indexer.block_size == state.block_size == indexer.block_size
-    assert indexer.page_size_bytes > store_indexer.page_size_bytes
+    assert indexer.page_size_bytes == store_indexer.page_size_bytes
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
@@ -386,6 +392,7 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     register_all_kvcache_specs(None)
     runtime, inputs = _hybrid_c8_inputs(24, 69, 795 * 1024, 131072, torch.float8_e4m3fn)
     runtime.max_in_flight_tokens = 2048
+    runtime.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
     config = KVCacheConfig(2048, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
     block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
@@ -397,6 +404,7 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
         block_size,
         hash_size,
         max_in_flight_tokens=runtime.max_in_flight_tokens,
+        enable_kv_cache_events=runtime.kv_events_config.enable_kv_cache_events,
     )
 
     coordinator = get_hisparse_coordinator(manager)
@@ -422,6 +430,23 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     _, hit, _ = manager.get_computed_blocks(request("second"))
     assert hit == 3968
     assert groups[1].blocks_per_slab == 2
+
+    # Each logical page must publish its own hash. Reusing the slabs after
+    # draining the device queue must publish removals into the new queue.
+    def indexer_hashes(event_type):
+        return [
+            h
+            for event in manager.take_events()
+            if isinstance(event, event_type) and event.group_idx == 1
+            for h in event.block_hashes
+        ]
+
+    stored = indexer_hashes(BlockStored)
+    assert stored == [maybe_convert_block_hash(h) for h in first.block_hashes]
+    pool = manager.block_pool
+    slabs = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert sorted(indexer_hashes(BlockRemoved)) == sorted(stored)
+    pool.free_blocks(slabs)
 
 
 def _packed_indexer(slab_budget):
@@ -524,3 +549,62 @@ def test_packed_indexer_can_shorten_a_fragmented_hit_to_one_page():
     )
     assert length == 128 and hits == pages[:1]
     assert manager.get_num_blocks_to_allocate("b", 640, hits, length, length, 640) == 3
+
+
+@pytest.mark.parametrize("k", [2, 3, 5])
+def test_packed_indexer_slab_lifetime(k):
+    from vllm.v1.core.block_pool import BlockPool
+
+    from vllm_ascend.hisparse.indexer_pool import _IndexerPool
+
+    device = BlockPool(4, True, 128)
+    pool = _IndexerPool(device, k)
+    assert pool.tail_space(pool.null_block) == 0
+    pages = pool.get_new_blocks(3 * k)
+    hashes = [i.to_bytes(4, "big") for i in range(k)]
+    request = Request("a", [1] * (128 * k), SamplingParams(max_tokens=1), None, block_hashes=hashes)
+    pool.cache_full_blocks(request, pages, 0, k, 128, 1)
+    device.free_blocks(pages)
+    assert device.get_num_free_blocks() == 3
+
+    # A hit on all pages in the first slab must take just one physical reference.
+    pool.touch(pages[:k])
+    assert device.blocks[1].ref_cnt == 1
+    assert not pool.reset_prefix_cache()
+    device.free_blocks(pages[: k - 1])
+    assert device.get_num_free_blocks() == 2
+    device.free_blocks([pages[k - 1]])
+    assert device.get_num_free_blocks() == 3
+    # The last uncached slab is reused first, followed by the other uncached
+    # slab. Only reusing the cached slab should evict its logical pages.
+    for block_id in (3, 2):
+        assert device.get_new_blocks(1)[0].block_id == block_id
+    assert pool.get_cached_block(hashes[0], [1]) == [pages[0]]
+    assert device.get_new_blocks(1)[0].block_id == 1
+    assert all(pool.get_cached_block(h, [1]) is None for h in hashes)
+    device.free_blocks(device.blocks[1:])
+    assert device.reset_prefix_cache()
+
+
+def test_packed_indexer_rechecks_shared_tail_before_allocation():
+    manager = _packed_indexer(2)
+    pool = manager.block_pool
+    prefix = manager.allocate_new_blocks("prefix", 128, 128)
+    request = Request("prefix", [1] * 128, SamplingParams(max_tokens=1), None, block_hashes=[b"a"])
+    pool.cache_full_blocks(request, prefix, 0, 1, 128, 1)
+    manager.new_step_starts()
+
+    def demand(rid):
+        return manager.get_num_blocks_to_allocate(rid, 256, prefix, 128, 128, 256)
+
+    assert demand("b") == demand("c") == 0
+    manager.add_local_computed_blocks("b", prefix, 128, 0)
+    (b,) = manager.allocate_new_blocks("b", 256, 256)
+    assert demand("c") == 1
+    manager.add_local_computed_blocks("c", prefix, 128, 0)
+    (c,) = manager.allocate_new_blocks("c", 256, 256)
+    assert b.block_id == prefix[0].block_id + 1
+    assert c.block_id // 2 != b.block_id // 2
+    for rid in ("b", "c", "prefix"):
+        pool.device.free_blocks(manager.pop_blocks_for_free(rid))
+    assert pool.device.get_num_free_blocks() == pool.device.num_gpu_blocks - 1
