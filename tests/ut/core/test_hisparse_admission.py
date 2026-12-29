@@ -401,7 +401,9 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     runtime, inputs = _hybrid_c8_inputs()
     runtime.max_in_flight_tokens = 2048
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    config = KVCacheConfig(2048, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
+    # Leave exactly 17 Indexer slabs after reserving the null block and other groups.
+    num_blocks = 1 + groups[1].manager_config.params.other_blocks + 17
+    config = KVCacheConfig(num_blocks, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
     block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
     config.hash_block_size = hash_size
     config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(config, runtime, block_size, hash_size)
@@ -416,9 +418,9 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
 
     coordinator = get_hisparse_coordinator(manager)
 
-    def request(req_id):
-        hashes = [i.to_bytes(4, "big") for i in range(4096 // hash_size)]
-        return Request(req_id, list(range(4096)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
+    def request(req_id, length=4096):
+        hashes = [i.to_bytes(4, "big") for i in range(length // hash_size)]
+        return Request(req_id, list(range(length)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
 
     # Replay the 2048-token scheduler budget. Ascend KDA only emits state
     # at chunk ends, so there is no checkpoint at the 256-token grid's 3840.
@@ -434,6 +436,15 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     first_ids = manager.get_block_ids(first.request_id)[1]
     manager.free(first)
     manager.new_step_starts()
+    # For 34 logical pages, a one-page hit needs 18 slabs but all 32 cached
+    # pages plus two new ones fit in 17. Losing the last KDA checkpoint
+    # shortens the hit to 31 pages, which would need 18 slabs again.
+    longer = request("longer", 4225)
+    blocks, hit, _ = manager.get_computed_blocks(longer)
+    assert hit == 4096
+    manager.block_pool.evict_blocks({blocks.blocks[-1][-1].block_id})
+    assert manager.get_computed_blocks(longer)[1] == 0
+
     # Check before a second prefill can create the missing shared checkpoint.
     second = request("second")
     computed, hit, _ = manager.get_computed_blocks(second)
@@ -505,7 +516,7 @@ def _cache_indexer_pages(pool, pages, hashes):
     "cached_indices, tokens, slab_budget, alignment, expected_hit",
     [
         # A divergent fourth page needs a third slab to preserve the cached sibling.
-        ([0, 1, 2, 3], 512, 2, 128, 0),
+        ([0, 1, 2, 3], 512, 2, 128, 256),
         ([0, 1, 2, 3], 512, 3, 128, 384),
         # Separate slabs. Only the first page fits, and only at 128-token alignment.
         ([0, 2], 640, 3, 128, 128),

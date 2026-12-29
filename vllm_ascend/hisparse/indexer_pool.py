@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -119,16 +119,20 @@ class _IndexerPool(SharedEventQueueBlockPool):
             self.device.free_blocks(reversed(uncached))
 
 
-class IndexerManager(FullAttentionManager):
-    """Keep native full-attention lookup and report device demand in slabs."""
+class IndexerManager(SingleTypeKVCacheManager):
+    """Reuse full-attention hashes, but recheck capacity when another group shortens a hit.
+
+    Core trims FullAttentionManager hits without another lookup. A packed
+    prefix may need an extra slab after trimming, so it must participate
+    in the hybrid coordinator's repeated lookups.
+    """
 
     @dataclass(frozen=True, slots=True)
-    class Params(FullAttentionManager.Params):
+    class Params(SingleTypeKVCacheManager.Params):
         blocks_per_slab: int
         # Per-request device blocks budgeted for Resident, Hot and recurrent groups.
         other_blocks: int
 
-    supports_fine_grained_hash_lookup = False
     block_pool: _IndexerPool
 
     def __init__(self, kv_cache_group: PackedIndexerGroup, block_pool: BlockPool, **kwargs):
@@ -155,7 +159,7 @@ class IndexerManager(FullAttentionManager):
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        hits, length = super().find_longest_cache_hit(
+        hits, length = FullAttentionManager.find_longest_cache_hit(
             block_hashes,
             max_length,
             kv_cache_group_ids,
@@ -174,23 +178,21 @@ class IndexerManager(FullAttentionManager):
         total_pages = cdiv(num_request_tokens or max_length + 1, block_size)
         if not length or total_pages <= slab_budget:
             return hits, length
-        # Core may trim full-attention hits after consulting the recurrent
-        # groups without asking us again. Every shorter prefix must fit too.
+        # A longer hit can cost less when it reuses another page in a
+        # slab already counted. Keep the longest aligned hit that fits.
         (pages,) = hits
         hit_slab_ids = set()
         blocks_per_slab = block_pool.blocks_per_slab
         last_fit = 0
         for count, page in enumerate(pages, start=1):
             hit_slab_ids.add(page.block_id // blocks_per_slab)
-            # Core can only trim a hit to an aligned prefix. A partial
-            # prefix may cost more slabs than the next aligned one.
             if count * block_size % alignment_tokens:
                 continue
             remaining_pages = max(0, total_pages - count - block_pool.tail_space(page))
-            if len(hit_slab_ids) + cdiv(remaining_pages, blocks_per_slab) > slab_budget:
-                return (pages[:last_fit],), last_fit * block_size
-            last_fit = count
-        return hits, length
+            if len(hit_slab_ids) + cdiv(remaining_pages, blocks_per_slab) <= slab_budget:
+                last_fit = count
+        del pages[last_fit:]
+        return hits, last_fit * block_size
 
     def get_num_blocks_to_allocate(
         self,
