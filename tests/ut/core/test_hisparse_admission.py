@@ -14,6 +14,7 @@ import torch
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
@@ -27,7 +28,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -123,7 +124,7 @@ def _cache_configs(
     return config, cache
 
 
-def _cache_manager(config, cache):
+def _cache_manager(config, cache, *, enable_caching=False, enable_kv_cache_events=False):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
     scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
@@ -132,8 +133,16 @@ def _cache_manager(config, cache):
         scheduler_block_size=block_size,
         hash_block_size=block_size,
         max_in_flight_tokens=config.max_in_flight_tokens,
-        enable_caching=False,
+        enable_caching=enable_caching,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
+
+
+class HiSparseConnector(CoreHiSparseConnector):
+    """Same name as the built-in connector, but imports external KV."""
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        return 128, True
 
 
 def test_hybrid_hisparse_connector_admission_and_indexer_packing():
@@ -151,15 +160,22 @@ def test_hybrid_hisparse_connector_admission_and_indexer_packing():
 
     runtime.kv_transfer_config = _transfer_config(None)
     source, indexer, resident, hot, recurrent = builder.get_kv_cache_groups(runtime, inputs)
-    # Loading the same connector by module path does not change its KV access.
-    runtime.kv_transfer_config.kv_connector_module_path = "vllm_ascend.hisparse.connector"
-    assert builder.get_kv_cache_groups(runtime, inputs)[1] == indexer
 
     # Offloading addresses individual blocks and uses Core's unadjusted Resident budget.
     runtime.kv_transfer_config = _transfer_config("OffloadingConnector")
     _, offload_indexer, offload_resident, *_ = builder.get_kv_cache_groups(runtime, inputs)
     assert offload_indexer.manager_cls is FullAttentionManager
     assert offload_resident.max_allocated_blocks_per_request(runtime) == 8
+
+    # Only the connector that imports external KV needs the single-page layout.
+    for path, expected in (("vllm_ascend.hisparse.connector", indexer), (__name__, offload_indexer)):
+        child = dict(kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_module_path=path)
+        runtime.kv_transfer_config = KVTransferConfig(**child)
+        assert builder.get_kv_cache_groups(runtime, inputs)[1] == expected
+        runtime.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": [child]}
+        )
+        assert builder.get_kv_cache_groups(runtime, inputs)[1] == expected
 
     runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
     store_groups = builder.get_kv_cache_groups(runtime, inputs)
@@ -392,46 +408,69 @@ def test_hisparse_slab_padding_is_idempotent():
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
 
 
-def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
+def _packed_cache_manager(slab_budget, in_flight=1024):
     from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
 
     from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
 
     register_all_kvcache_specs(None)
     runtime, inputs = _hybrid_c8_inputs()
-    runtime.max_in_flight_tokens = 2048
+    runtime.max_in_flight_tokens = in_flight
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    # Leave exactly 17 Indexer slabs after reserving the null block and other groups.
-    num_blocks = 1 + groups[1].manager_config.params.other_blocks + 17
+    assert groups[1].blocks_per_slab == 2
+    reserved = groups[1].manager_config.params.other_blocks
+    # KDA states, Resident pages including the pinned tail, and Hot buffers.
+    assert reserved == 69 * 2 + 3 * (in_flight // 128 + 2) + 3 * 32
+    num_blocks = 1 + reserved + slab_budget
     config = KVCacheConfig(num_blocks, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
     block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
+    assert block_size == hash_size == groups[0].block_size == 128
     config.hash_block_size = hash_size
     config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(config, runtime, block_size, hash_size)
-    manager = KVCacheManager(
-        config,
-        runtime.model_config.max_model_len,
-        block_size,
-        hash_size,
-        max_in_flight_tokens=runtime.max_in_flight_tokens,
-        enable_kv_cache_events=True,
-    )
+    config.needs_kv_cache_zeroing = True
+    return _cache_manager(runtime, config, enable_caching=True, enable_kv_cache_events=True)
 
+
+def _packed_request(req_id, length=4096):
+    hashes = [i.to_bytes(4, "big") for i in range(length // 128)]
+    return Request(req_id, list(range(length)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
+
+
+def _prefill_chunk(manager, coordinator, request, tokens):
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, tokens) is not None
+    request.num_computed_tokens += tokens
+    coordinator.advance_scheduled([(request.request_id, request.num_computed_tokens)])
+    return {t.transfer_id: 1 for t in coordinator.build_transfer_command().page_transfers}
+
+
+def test_packed_indexer_reset_waits_for_write_back():
+    manager = _packed_cache_manager(1)
     coordinator = get_hisparse_coordinator(manager)
+    first = _packed_request("first", 128)
+    pending = _prefill_chunk(manager, coordinator, first, 128)
+    coordinator.update_transfers(pending, {})
+    first.status = RequestStatus.FINISHED_STOPPED
+    manager.free(first)
 
-    def request(req_id, length=4096):
-        hashes = [i.to_bytes(4, "big") for i in range(length // hash_size)]
-        return Request(req_id, list(range(length)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
+    # The request released its Indexer pages, but the write-back still owns device blocks.
+    assert not manager.reset_prefix_cache()
+    coordinator.update_transfers({}, pending)
+    manager.new_step_starts()
+    second = _packed_request("second", 256)
+    assert manager.get_computed_blocks(second)[1] == 128
+    assert manager.reset_prefix_cache()
+    assert manager.get_computed_blocks(second)[1] == 0
 
+
+def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
+    manager = _packed_cache_manager(17, in_flight=2048)
+    coordinator = get_hisparse_coordinator(manager)
     # Replay the 2048-token scheduler budget. Ascend KDA only emits state
     # at chunk ends, so there is no checkpoint at the 256-token grid's 3840.
-    first = request("first")
+    first = _packed_request("first")
     for chunk in (2048, 1920, 128):
-        manager.new_step_starts()
-        assert manager.allocate_slots(first, chunk) is not None
-        first.num_computed_tokens += chunk
-        coordinator.advance_scheduled([(first.request_id, first.num_computed_tokens)])
-        command = coordinator.build_transfer_command()
-        completed = {t.transfer_id: 1 for t in command.page_transfers}
+        completed = _prefill_chunk(manager, coordinator, first, chunk)
         coordinator.update_transfers(completed, completed)
     first_ids = manager.get_block_ids(first.request_id)[1]
     manager.free(first)
@@ -439,17 +478,16 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     # For 34 logical pages, a one-page hit needs 18 slabs but all 32 cached
     # pages plus two new ones fit in 17. Losing the last KDA checkpoint
     # shortens the hit to 31 pages, which would need 18 slabs again.
-    longer = request("longer", 4225)
+    longer = _packed_request("longer", 4225)
     blocks, hit, _ = manager.get_computed_blocks(longer)
     assert hit == 4096
     manager.block_pool.evict_blocks({blocks.blocks[-1][-1].block_id})
     assert manager.get_computed_blocks(longer)[1] == 0
 
     # Check before a second prefill can create the missing shared checkpoint.
-    second = request("second")
+    second = _packed_request("second")
     computed, hit, _ = manager.get_computed_blocks(second)
     assert hit == 3968
-    assert groups[1].blocks_per_slab == 2
 
     # Each logical page must publish its own hash. Reusing the slabs after
     # draining the device queue must publish removals into the new queue.
@@ -478,33 +516,8 @@ def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     pool.free_blocks(slabs)
 
 
-@pytest.fixture(scope="module")
-def make_packed_indexer():
-    """Plan once and give each test fresh logical pages and device blocks."""
-    from vllm.v1.core.block_pool import BlockPool
-
-    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
-
-    register_all_kvcache_specs(None)
-    runtime, inputs = _hybrid_c8_inputs()
-    indexer = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)[1]
-    reserved = indexer.manager_config.params.other_blocks
-    # 69 recurrent groups, three 8-page chunks with two pinned tail pages each, and three Hot groups.
-    assert reserved == 69 * 2 + 3 * (8 + 2) + 3 * 32
-    assert indexer.blocks_per_slab == 2
-
-    def make(slab_budget):
-        device = BlockPool(1 + reserved + slab_budget, True, 128)
-        return indexer.manager_cls(
-            kv_cache_group=indexer,
-            block_pool=device,
-            enable_caching=True,
-            kv_cache_group_id=1,
-            scheduler_block_size=128,
-            needs_kv_cache_zeroing=True,
-        )
-
-    return make
+def _packed_indexer(slab_budget):
+    return _packed_cache_manager(slab_budget).coordinator.single_type_managers[1]
 
 
 def _cache_indexer_pages(pool, pages, hashes):
@@ -525,10 +538,8 @@ def _cache_indexer_pages(pool, pages, hashes):
         ([0, 1], 512, 2, 256, 256),
     ],
 )
-def test_packed_indexer_branch_admission(
-    make_packed_indexer, cached_indices, tokens, slab_budget, alignment, expected_hit
-):
-    manager = make_packed_indexer(slab_budget)
+def test_packed_indexer_branch_admission(cached_indices, tokens, slab_budget, alignment, expected_hit):
+    manager = _packed_indexer(slab_budget)
     pool = manager.block_pool
     device = pool.device
     # Leave only the Indexer budget available for the hit and its continuation.
@@ -557,8 +568,8 @@ def test_packed_indexer_branch_admission(
     assert pool.get_cached_block(b"a", [1]) is None
 
 
-def test_packed_indexer_null_page_does_not_pin_a_slab(make_packed_indexer):
-    manager = make_packed_indexer(1)
+def test_packed_indexer_null_page_does_not_pin_a_slab():
+    manager = _packed_indexer(1)
     assert manager.get_num_blocks_to_allocate("a", 128, [manager.block_pool.null_block], 128, 128, 128) == 0
 
 
@@ -595,8 +606,8 @@ def test_packed_indexer_slab_lifetime():
     assert device.reset_prefix_cache()
 
 
-def test_packed_indexer_shared_tail_allocation_and_delayed_free(make_packed_indexer):
-    manager = make_packed_indexer(2)
+def test_packed_indexer_shared_tail_allocation_and_delayed_free():
+    manager = _packed_indexer(2)
     pool = manager.block_pool
     free = pool.device.get_num_free_blocks()
     prefix = manager.allocate_new_blocks("a", 128, 128)

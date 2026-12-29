@@ -31,13 +31,7 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block_from_builder,
 )
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    HiSparseDeviceManager,
-    HiSparseHostManager,
-    HiSparseHotManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -218,6 +212,8 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager, HiSparseHotManager
+
     assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
         HiSparseHostManager,
         HiSparseDeviceManager,
@@ -246,13 +242,7 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_si
     config.cache_config.prefix_match_unit = None
     config.kv_transfer_config = None
     config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, qk_rope_head_dim=0, index_topk=2048)
-    config.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1,
-        data_parallel_size=1,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        max_dcp_size=1,
-    )
+    config.parallel_config.pipeline_parallel_size = config.parallel_config.data_parallel_size = 1
     config.compilation_config = SimpleNamespace(static_forward_context={})
     monkeypatch.setattr(kv_cache, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
@@ -686,41 +676,36 @@ def test_hybrid_hisparse_preserves_mixed_indexer_formats():
     assert indexer.kv_cache_specs["indexer.1"].dtype == torch.int8
 
 
-def test_hybrid_hisparse_preserves_indexer_alignment_without_widening_stride():
-    # Two 396 KiB pages fit, but the second would violate 4 KiB alignment at 410 KiB.
-    runtime, inputs = _hybrid_c8_inputs(block_stride_alignment=4096, block_table_block_size=1536)
-    runtime.cache_config.block_size = 1536
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    assert groups[1].manager_cls is FullAttentionManager
-    assert all(spec.block_table_block_size == 128 for spec in groups[1].kv_cache_specs.values())
-    assert groups[-1].max_allocated_blocks_per_request(runtime) == 2
-    assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == 820 * 1024
-
-
 @pytest.mark.parametrize(
-    "max_len, in_flight, stride_kib",
+    "max_len, in_flight, alignment, stride_kib, pages",
     [
-        (131_072, 1024, 820),
+        (131_072, 1024, None, 820, 2),
+        # Two 396 KiB pages fit, but the second would violate 4 KiB alignment at 410 KiB.
+        (131_072, 1024, 4096, 820, 1),
         # A spurious Mamba decode hold would favor 820 KiB.
-        (16_384, 8192, 984),
+        (16_384, 8192, None, 984, 2),
         # Omitting the two retained pages per Resident group would favor 820 KiB.
-        (19_456, 8192, 984),
+        (19_456, 8192, None, 984, 2),
         # Scoring Indexer packing before choosing the stride would favor 984 KiB.
-        (24_576, 8192, 820),
+        (24_576, 8192, None, 820, 2),
     ],
 )
-def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len, in_flight, stride_kib):
+def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len, in_flight, alignment, stride_kib, pages):
     # Core resizes the hybrid page before updating the global block size.
-    runtime, inputs = _hybrid_c8_inputs(max_len=max_len, block_table_block_size=1536)
+    runtime, inputs = _hybrid_c8_inputs(max_len=max_len, block_table_block_size=1536, block_stride_alignment=alignment)
     runtime.max_in_flight_tokens = in_flight
     runtime.cache_config.block_size = 1536
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, inputs)
     indexer = groups[1]
-    assert indexer.blocks_per_slab == 2
+    assert indexer.manager_cls is (IndexerManager if pages > 1 else FullAttentionManager)
     assert all(spec.block_table_block_size == 128 for spec in indexer.kv_cache_specs.values())
     assert groups[-1].max_allocated_blocks_per_request(runtime) == 2
-    blocks = indexer.manager_config.params.other_blocks + indexer.max_allocated_blocks_per_request(runtime)
+    assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
+    blocks = sum(g.max_allocated_blocks_per_request(runtime) for g in groups[1:])
+    if pages > 1:
+        assert indexer.blocks_per_slab == pages
+        assert indexer.manager_config.params.other_blocks == blocks - indexer.max_allocated_blocks_per_request(runtime)
     assert _max_memory_usage_bytes_from_groups(builder, runtime, groups) == blocks * stride_kib * 1024
     assert runtime.cache_config.block_size == 1536
 

@@ -65,6 +65,11 @@ class _IndexerPool(SharedEventQueueBlockPool):
         self._issued.pop(block.block_id, None)
         self.evict_blocks({page.block_id for page in self._pages(block.block_id) if page.block_hash is not None})
 
+    def reset_prefix_cache(self) -> bool:
+        # A write-back can keep device blocks busy after all logical pages
+        # are free. Preserve their hashes until the device pool can reset.
+        return self.device.get_usage() == 0 and super().reset_prefix_cache()
+
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         slab_ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)
         idle_slabs = [self.device.blocks[i] for i in slab_ids if not self.device.blocks[i].ref_cnt]

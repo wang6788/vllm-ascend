@@ -525,18 +525,35 @@ class _HiSparseMambaGroup(KVCacheGroup):
         return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
 
 
+def _uses_local_hisparse(vllm_config: VllmConfig) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return True
+    if transfer.connector_names() != ["HiSparseConnector"]:
+        return False
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
+
+    # Resolve the actual implementation, including a single wrapped HiSparse child.
+    if transfer.kv_connector == "MultiConnector" and not transfer.kv_connector_module_path:
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+        (child,) = transfer.kv_connector_extra_config["connectors"]
+        transfer = MultiConnector._build_child_config(transfer, child)
+    connector = KVConnectorFactory.get_connector_class(transfer)
+    # TODO: Allow external hits once Core can zero imported pages without treating
+    # logical Indexer IDs as physical blocks (vllm-project/vllm#71224).
+    return connector.get_num_new_matched_tokens is HiSparseConnector.get_num_new_matched_tokens
+
+
 def _can_pack_indexer(
     vllm_config: VllmConfig,
     group: KVCacheGroup,
     spec: AscendSFAIndexerCacheSpec,
     recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]],
 ) -> bool:
-    transfer = vllm_config.kv_transfer_config
     cache = vllm_config.cache_config
-    # TODO: Enable transfer when connectors can map logical Indexer IDs
-    # to individual pages within a shared device block.
-    if transfer is not None and transfer.connector_names() != ["HiSparseConnector"]:
-        return False
     # _HiSparseMambaGroup budgets checkpoints on the native page boundary.
     if cache.enable_prefix_caching and any(
         entry.manager_cls is not MambaManager or entry.spec.block_size != group.block_size
@@ -554,6 +571,7 @@ def _can_pack_indexer(
         and spec.cache_sparse_li_c8
         and spec.indexer_cp_size == spec.tokens_per_state == 1
         and all(other == spec for other in group.kv_cache_specs.values())
+        and _uses_local_hisparse(vllm_config)
     )
 
 
