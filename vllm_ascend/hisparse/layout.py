@@ -34,7 +34,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
@@ -238,6 +237,8 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         }
         page_runs = _get_hisparse_page_runs(source_group, page_entries)
         indexer_specs = indexer_group.kv_cache_specs.values()
+        indexer_spec = next(iter(indexer_specs))
+        assert isinstance(indexer_spec, AscendSFAIndexerCacheSpec)
         recurrent_specs = [layers[name].spec for names in recurrent_buckets.values() for name in names]
         device_specs = [*indexer_specs, *page_specs.values(), *recurrent_specs]
         # HiSparse uses a block-outermost layout. Its alignment is common to all groups.
@@ -250,19 +251,20 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         )
 
         # Local Resident and recurrent budgets apply even if only one Indexer page fits.
-        can_pack = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
-            vllm_config, indexer_group, recurrent_buckets
+        can_pack_indexer = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
+            vllm_config, indexer_group, indexer_spec, recurrent_buckets
         )
-        resident_cls = _LocalResidentGroup if can_pack else KVCacheGroup
-        state_cls: type[KVCacheGroup] = KVCacheGroup
+        resident_group_cls = _LocalResidentGroup if can_pack_indexer else KVCacheGroup
+        recurrent_group_cls: type[KVCacheGroup] = KVCacheGroup
         scoring_config = vllm_config
-        if can_pack and vllm_config.cache_config.enable_prefix_caching:
-            state_cls = _HiSparseMambaGroup
+        if can_pack_indexer and vllm_config.cache_config.enable_prefix_caching:
+            recurrent_group_cls = _HiSparseMambaGroup
             scoring_config = _with_native_block_size(vllm_config, indexer_group.block_size)
 
         def make_candidate_groups(block_stride: int):
-            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, resident_cls)
-            return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride, state_cls)]
+            page_groups = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, resident_group_cls)
+            recurrent_groups = make_recurrent_groups(block_stride, recurrent_group_cls)
+            return [source_group, indexer_group, *page_groups, *recurrent_groups]
 
         scoring_builder = builder or kv_cache_planning.DefaultKVCacheConfigBuilder()
         # Core scores actual device memory use. Sorting prefers the smaller
@@ -273,24 +275,24 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 scoring_builder, scoring_config, groups
             ),
         )
-        if not can_pack:
+        if not can_pack_indexer:
             return groups
 
         # Fill only the slack in the selected device stride. Widening it
         # can increase recurrent padding and force an early Hot allocation.
         stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
-        spec = next(iter(indexer_specs))
-        alignment = spec.get_block_stride_alignment()
+        page_alignment = indexer_spec.get_block_stride_alignment()
         # Each native page must start at an aligned offset within the slab.
-        pages = next(n for n in range(stride // indexer_group.page_size_bytes, 0, -1) if stride % (n * alignment) == 0)
-        if pages > 1:
+        max_pages = stride // indexer_group.page_size_bytes
+        blocks_per_slab = next(n for n in range(max_pages, 0, -1) if stride % (n * page_alignment) == 0)
+        if blocks_per_slab > 1:
             # An APC hit must leave room for the other device groups in the selected layout.
-            other_blocks = sum(g.max_allocated_blocks_per_request(scoring_config) for g in groups[2:])
-            groups[1] = _pack_indexer_group(indexer_group, pages, other_blocks)
-        elif spec.block_table_block_size not in (None, indexer_group.block_size):
+            other_group_blocks = sum(g.max_allocated_blocks_per_request(scoring_config) for g in groups[2:])
+            groups[1] = _pack_indexer_group(indexer_group, indexer_spec, blocks_per_slab, other_group_blocks)
+        elif indexer_spec.block_table_block_size not in (None, indexer_group.block_size):
             # Hybrid resizing can leave the old table span on a single native page too.
-            native = replace(spec, block_table_block_size=indexer_group.block_size)
-            groups[1] = replace(indexer_group, kv_cache_specs=dict.fromkeys(indexer_group.layer_names, native))
+            native_spec = replace(indexer_spec, block_table_block_size=indexer_group.block_size)
+            groups[1] = replace(indexer_group, kv_cache_specs=dict.fromkeys(indexer_group.layer_names, native_spec))
         return groups
 
 
@@ -475,7 +477,10 @@ class _LocalResidentGroup(KVCacheGroup):
 
 
 def _repack_hisparse_page_groups(
-    page_runs: list[list[_PageUnit]], page_entries, block_stride: int, resident_group: type[KVCacheGroup] = KVCacheGroup
+    page_runs: list[list[_PageUnit]],
+    page_entries,
+    block_stride: int,
+    resident_group_cls: type[KVCacheGroup] = KVCacheGroup,
 ):
     """Build Resident and Hot groups from the same partitions."""
     partitions: list[list[str]] = []
@@ -493,7 +498,7 @@ def _repack_hisparse_page_groups(
 
     groups = []
     for suffix in _HISPARSE_PAGE_SUFFIXES:
-        group_cls = resident_group if suffix == HISPARSE_DEVICE_SUFFIX else KVCacheGroup
+        group_cls = resident_group_cls if suffix == HISPARSE_DEVICE_SUFFIX else KVCacheGroup
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
             groups.append(group_cls.from_layers(group_entries, enable_kv_transfer=False))
@@ -521,12 +526,15 @@ class _HiSparseMambaGroup(KVCacheGroup):
 
 
 def _can_pack_indexer(
-    vllm_config: VllmConfig, group: KVCacheGroup, recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]]
+    vllm_config: VllmConfig,
+    group: KVCacheGroup,
+    spec: AscendSFAIndexerCacheSpec,
+    recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]],
 ) -> bool:
     transfer = vllm_config.kv_transfer_config
     cache = vllm_config.cache_config
-    # TODO: Keep Indexer pages local until transfer supports blocks_per_slab.
-    # Core currently budgets offload for a whole slab per logical page.
+    # TODO: Enable transfer when connectors can map logical Indexer IDs
+    # to individual pages within a shared device block.
     if transfer is not None and transfer.connector_names() != ["HiSparseConnector"]:
         return False
     # _HiSparseMambaGroup budgets checkpoints on the native page boundary.
@@ -535,34 +543,33 @@ def _can_pack_indexer(
         for _, entry in recurrent_buckets
     ):
         return False
-    # Replacing a FullAttentionManager subclass would discard its policy.
-    # _split_indexer_pages creates BLHNC views using the first layer's C8 spec.
-    specs = iter(group.kv_cache_specs.values())
-    spec = next(specs)
+    # Each block holds contiguous layer pages. C8 has one head, so both
+    # BLHNC and BLNHC store the same rows within a page.
+    layout = cache.get_resolved_kv_cache_layout()
+    if not (layout.is_block_outermost and layout.is_block_compact):
+        return False
+    # Packing replaces the manager and uses one native C8 spec for all layers.
     return (
         group.manager_cls is FullAttentionManager
-        and cache.get_resolved_kv_cache_layout() == KVCacheLayout.BLHNC
-        and isinstance(spec, AscendSFAIndexerCacheSpec)
         and spec.cache_sparse_li_c8
-        and spec.indexer_cp_size == 1
-        and spec.tokens_per_state == 1
-        and all(other == spec for other in specs)
+        and spec.indexer_cp_size == spec.tokens_per_state == 1
+        and all(other == spec for other in group.kv_cache_specs.values())
     )
 
 
-def _pack_indexer_group(group: KVCacheGroup, pages: int, other_blocks: int) -> PackedIndexerGroup:
+def _pack_indexer_group(
+    group: KVCacheGroup, spec: AscendSFAIndexerCacheSpec, blocks_per_slab: int, other_group_blocks: int
+) -> PackedIndexerGroup:
     """Keep native table entries even if hybrid alignment previously enlarged the block."""
-    spec = next(iter(group.kv_cache_specs.values()))
-    assert isinstance(spec, AscendSFAIndexerCacheSpec)
     # mypy --follow-imports skip cannot see the inherited stride field.
-    packed = replace(  # type: ignore[call-arg]
+    packed_spec = replace(  # type: ignore[call-arg]
         spec,
         block_table_block_size=group.block_size,
-        block_stride_alignment=spec.get_block_stride_alignment() * pages,
+        block_stride_alignment=spec.get_block_stride_alignment() * blocks_per_slab,
     )
     return PackedIndexerGroup(
-        kv_cache_specs=dict.fromkeys(group.layer_names, packed),
-        manager_config=IndexerManager.config(blocks_per_slab=pages, other_blocks=other_blocks),
+        kv_cache_specs=dict.fromkeys(group.layer_names, packed_spec),
+        manager_config=IndexerManager.config(blocks_per_slab=blocks_per_slab, other_blocks=other_group_blocks),
         block_size=group.block_size,
         dcp_sharded=group.dcp_sharded,
         enable_kv_transfer=group.enable_kv_transfer,
