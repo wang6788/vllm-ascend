@@ -474,8 +474,8 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     config, inputs = _hybrid_c8_inputs()
     config.speculative_config = runtime.speculative_config
     _, packed_indexer, *others = builder.get_kv_cache_groups(config, inputs)
-    assert packed_indexer.blocks_per_slab == 2
     params = packed_indexer.manager_config.params
+    assert params.blocks_per_slab == 2
     assert params.other_blocks == sum(g.max_allocated_blocks_per_request(config) for g in others)
 
 
@@ -755,8 +755,9 @@ def test_hybrid_hisparse_ignores_pre_resize_indexer_span(max_len, in_flight, ali
     assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == stride_kib * 1024
     blocks = sum(g.max_allocated_blocks_per_request(runtime) for g in groups[1:])
     if pages > 1:
-        assert indexer.blocks_per_slab == pages
-        assert indexer.manager_config.params.other_blocks == blocks - indexer.max_allocated_blocks_per_request(runtime)
+        params = indexer.manager_config.params
+        assert params.blocks_per_slab == pages
+        assert params.other_blocks == blocks - indexer.max_allocated_blocks_per_request(runtime)
     assert _max_memory_usage_bytes_from_groups(builder, runtime, groups) == blocks * stride_kib * 1024
     assert runtime.cache_config.block_size == 1536
 
@@ -772,7 +773,7 @@ def test_hybrid_hisparse_preserves_native_apc_alignment(prefix_match_unit, reten
     runtime.cache_config.prefix_cache_retention_interval = retention
     runtime.parallel_config.prefill_context_parallel_size = pcp
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    assert groups[1].blocks_per_slab == 2
+    assert groups[1].manager_config.params.blocks_per_slab == 2
     assert groups[-1].max_allocated_blocks_per_request(runtime) == 2
     config = KVCacheConfig(1, [], groups)
     sizes = resolve_kv_cache_block_sizes(config, runtime)
@@ -794,7 +795,8 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     groups = builder.get_kv_cache_groups(runtime, inputs)
     indexer = groups[1]
     assert indexer.block_size == 128
-    assert indexer.blocks_per_slab == 5
+    pages = indexer.manager_config.params.blocks_per_slab
+    assert pages == 5
     config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     AscendHiSparseBackend().validate_kv_cache_config(config)
     tensor = next(t for t in config.kv_cache_tensors if "indexer.0" in t.layers)
@@ -825,13 +827,13 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     native = inputs["indexer.0"].spec
     for i, name in enumerate(indexer.layer_names):
         key, scale = caches[name]
-        assert len(key) == len(scale) == config.num_blocks * indexer.blocks_per_slab
+        assert len(key) == len(scale) == config.num_blocks * pages
         assert key.stride(0) == scale.stride(0) * scale.element_size() == 82 * 1024
         start = tensor.offset + i * native.page_size_bytes
         assert key.data_ptr() == backing.data_ptr() + 256 + start
         if hasattr(caches, "memory"):
             spans = caches.memory.layer_spans[name]
-            assert len(spans) == indexer.blocks_per_slab
+            assert len(spans) == pages
             assert all(s.block_stride == tensor.block_stride and s.length == native.page_size_bytes for s in spans)
             for j, span in enumerate(spans):
                 assert caches.memory.address(span) == key[j].data_ptr()
@@ -841,7 +843,6 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     # A physical ID must select every key and scale page in that slab.
     from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
-    pages = indexer.blocks_per_slab
     group = AttentionGroup(AscendHiSparseIndexerBackend, indexer.layer_names, spec, 0)
     zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [group], [indexer.block_size], context, config.num_blocks)
     actual = set()
