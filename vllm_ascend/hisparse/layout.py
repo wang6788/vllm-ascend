@@ -44,7 +44,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.dspark import DSparkKVCacheGroup, select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.indexer_pool import IndexerManager, PackedIndexerGroup
+from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 
@@ -785,7 +785,8 @@ def _pack_indexer_group(
     spec_tokens = vllm_config.num_scheduled_spec_tokens
     if spec_tokens and vllm_config.scheduler_config.scheduler_reserve_full_isl:
         decode_step_tokens = 1 + spec_tokens + vllm_config.num_lookahead_tokens
-    return PackedIndexerGroup(
+    return replace(
+        group,
         kv_cache_specs=dict.fromkeys(group.layer_names, packed_spec),
         manager_config=IndexerManager.config(
             blocks_per_slab=blocks_per_slab,
@@ -793,8 +794,4 @@ def _pack_indexer_group(
             decode_step_tokens=decode_step_tokens,
             max_model_len=vllm_config.model_config.max_model_len,
         ),
-        block_size=group.block_size,
-        dcp_sharded=group.dcp_sharded,
-        enable_kv_transfer=group.enable_kv_transfer,
-        role=group.role,
     )

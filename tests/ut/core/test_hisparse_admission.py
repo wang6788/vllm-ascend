@@ -183,7 +183,7 @@ def test_hybrid_hisparse_connector_admission_and_indexer_packing():
 
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
     assert (store_source, store_hot, store_recurrent) == (source, hot, recurrent)
-    assert indexer.blocks_per_slab > 1
+    assert indexer.manager_config.params.blocks_per_slab > 1
     assert store_indexer == offload_indexer
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
@@ -418,8 +418,9 @@ def _packed_cache_manager(slab_budget, in_flight=1024, *, dspark=False):
     runtime, inputs = _hybrid_dspark_inputs(budget=in_flight // 2) if dspark else _hybrid_c8_inputs()
     runtime.max_in_flight_tokens = in_flight
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    assert groups[1].blocks_per_slab == 2
-    reserved = groups[1].manager_config.params.other_blocks
+    params = groups[1].manager_config.params
+    assert params.blocks_per_slab == 2
+    reserved = params.other_blocks
     # KDA states, Resident pages including the pinned tail, and Hot buffers.
     if not dspark:
         assert reserved == 69 * 2 + 3 * (in_flight // 128 + 2) + 3 * 32

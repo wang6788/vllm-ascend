@@ -20,23 +20,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
-from vllm.v1.kv_cache_interface import KVCacheGroup
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_utils import BlockHashList
-    from vllm.v1.kv_cache_interface import ManagerConfig
-
-
-class PackedIndexerGroup(KVCacheGroup):
-    """Keep the logical page size. Binding splits the selected stride into native pages."""
-
-    @property
-    def blocks_per_slab(self) -> int:
-        params = self.manager_config.params
-        assert isinstance(params, IndexerManager.Params)
-        return params.blocks_per_slab
+    from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig
 
 
 class _PackedPagePool(SharedEventQueueBlockPool):
@@ -161,8 +150,10 @@ class IndexerManager(SingleTypeKVCacheManager):
 
     block_pool: _PackedPagePool
 
-    def __init__(self, kv_cache_group: PackedIndexerGroup, block_pool: BlockPool, **kwargs):
-        page_pool = _PackedPagePool(block_pool, kv_cache_group.blocks_per_slab)
+    def __init__(self, kv_cache_group: KVCacheGroup, block_pool: BlockPool, **kwargs):
+        params = kv_cache_group.manager_config.params
+        assert isinstance(params, self.Params)
+        page_pool = _PackedPagePool(block_pool, params.blocks_per_slab)
         super().__init__(kv_cache_group, block_pool=page_pool, **kwargs)
 
     @classmethod
