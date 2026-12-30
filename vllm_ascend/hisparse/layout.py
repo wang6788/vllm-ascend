@@ -14,7 +14,12 @@ import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.hisparse.layout import (
     HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
@@ -25,6 +30,7 @@ from vllm.v1.hisparse.layout import (
 )
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiSparsePageSpec,
     KVCacheGroup,
     KVCacheGroupRole,
@@ -37,7 +43,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
+from vllm_ascend.hisparse.dspark import DSparkKVCacheGroup, select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.indexer_pool import IndexerManager, PackedIndexerGroup
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
@@ -254,7 +260,7 @@ class Glm54HiSparseLayout(HiSparseLayout):
 
 
 class HybridSFAHiSparseLayout(HiSparseLayout):
-    """Share the device pool across Indexer, Resident, Hot and recurrent groups.
+    """Share the device pool across Indexer, Resident, Hot, recurrent and DSpark draft groups.
 
     Source pages belong to a separate Host pool.
     """
@@ -278,28 +284,17 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             and any(cls._is_sparse_mla(spec) for spec in specs)
         )
 
-    def partition_layers(self, vllm_config: VllmConfig, layers: dict[str, KVCacheLayerConfig]):
-        # TODO: Support DSpark speculative decoding with HiSparse.
-        if any(layer.is_draft for layer in layers.values()):
-            raise ValueError(
-                "Ascend HiSparse with native SFA indexer and recurrent states does not support draft caches."
-            )
-        if (speculative_config := vllm_config.speculative_config) is not None and speculative_config.method not in (
-            "ngram",
-            "ngram_gpu",
-        ):
-            raise ValueError(
-                "Ascend HiSparse with native SFA indexer and recurrent states only supports "
-                f"ngram and ngram_gpu speculative decoding, got {speculative_config.method!r}."
-            )
-
+    def partition_layers(self, layers: Mapping[str, KVCacheLayerConfig]):
+        draft_layers = {}
         sparse_layer_entries = {}
         # A recurrent bucket has one page size and one layer config. The
         # config also includes the manager policy required to share a block table.
         recurrent_buckets = defaultdict(list)
         for name, layer in layers.items():
             spec = layer.spec
-            if isinstance(spec, MambaSpec):
+            if layer.is_draft:
+                draft_layers[name] = layer
+            elif isinstance(spec, MambaSpec):
                 recurrent_buckets[spec.page_size_bytes, layer].append(name)
             elif self._is_native_indexer(spec) or self._is_sparse_mla(spec):
                 sparse_layer_entries[name] = layer
@@ -307,7 +302,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 raise ValueError(
                     f"Unsupported cache spec in Ascend hybrid SFA HiSparse: {name} ({type(spec).__name__})."
                 )
-        return sparse_layer_entries, recurrent_buckets
+        return sparse_layer_entries, recurrent_buckets, draft_layers
 
     def make_groups(
         self,
@@ -316,7 +311,13 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         *,
         builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
     ) -> list[KVCacheGroup]:
-        sparse_layer_entries, recurrent_buckets = self.partition_layers(vllm_config, layers)
+        sparse_layer_entries, recurrent_buckets, draft_layers = self.partition_layers(layers)
+
+        # Only DSpark marks draft groups for _bind_dspark_views.
+        speculative = vllm_config.speculative_config
+        method = speculative.method if speculative is not None else None
+        if draft_layers and method != "dspark":
+            raise ValueError(f"Ascend hybrid SFA HiSparse only supports DSpark draft caches, got {method!r}.")
 
         # The upstream layout uses regular groups to size the indexer manager block.
         # Keep them out of this call: Ascend's component-major indexer binds one
@@ -338,7 +339,11 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             largest_sparse_group_bytes = max(
                 group.page_size_bytes for group in sparse_groups if not group.host_resident
             )
-            return sparse_groups + make_recurrent_groups(largest_sparse_group_bytes)
+            # Core's mixed-size planner requires the resolved layout.
+            draft_groups = [
+                KVCacheGroup.from_layers(bucket) for bucket in kv_cache_planning._bucket_layers(draft_layers)
+            ]
+            return sparse_groups + make_recurrent_groups(largest_sparse_group_bytes) + draft_groups
 
         # With a resolved layout, score the full device grouping. Core returns
         # Host Source and Indexer before the Resident and Hot page groups.
@@ -366,9 +371,10 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
 
         cache = vllm_config.cache_config
         local_kv_only = _uses_only_local_kv(vllm_config)
-        native_alignment = source_group.block_size == indexer_group.block_size and (
-            not cache.enable_prefix_caching
-            or _uses_native_checkpoint_alignment(indexer_group.block_size, recurrent_buckets)
+        native_alignment = source_group.block_size == indexer_group.block_size and _uses_native_checkpoint_alignment(
+            indexer_group.block_size,
+            recurrent_buckets if cache.enable_prefix_caching else (),
+            draft_layers.values(),
         )
         # Resident keeps its active tail even when the Indexer falls back to single pages.
         resident_group_cls = _LocalResidentGroup if local_kv_only else KVCacheGroup
@@ -392,12 +398,48 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 scoring_builder, scoring_config, groups
             ),
         )
+        # Keep the target partitions fixed. Score each DSpark candidate after
+        # filling the slack in its stride, without widening it for packing.
+        num_target_groups = len(groups)
         layout = cache.get_resolved_kv_cache_layout()
-        if local_kv_only and native_alignment and _can_pack_indexer(layout, indexer_group, indexer_spec):
-            # Packing must not widen the selected stride and increase recurrent padding.
-            stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
-            groups[1] = _pack_indexer_group(indexer_group, indexer_spec, stride, groups[2:], scoring_config)
-        return groups
+        can_pack_indexer = local_kv_only and native_alignment and _can_pack_indexer(layout, indexer_group, indexer_spec)
+        can_expand_draft = (
+            bool(draft_layers)
+            and local_kv_only
+            and native_alignment
+            and layout == KVCacheLayout.BLHNC
+            # The Ascend FA kernel reads 128-token pages.
+            and all(layer.spec.block_size == indexer_group.block_size == 128 for layer in draft_layers.values())
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        )
+
+        def pack_groups(candidate: list[KVCacheGroup]) -> list[KVCacheGroup]:
+            stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, candidate)
+            packed = candidate.copy()
+            if can_expand_draft:
+                drafts = [_expand_draft_group(g, stride) for g in candidate[num_target_groups:]]
+                # A narrow remainder group must not force a much coarser
+                # checkpoint grid than the other expanded draft groups.
+                boundaries = {g.block_size for g in drafts if isinstance(g, DSparkKVCacheGroup)}
+                if len(boundaries) == 1:
+                    packed[num_target_groups:] = drafts
+                    if cache.enable_prefix_caching:
+                        packed = _align_recurrent_groups(packed, boundaries.pop())
+            if can_pack_indexer:
+                packed[1] = _pack_indexer_group(indexer_group, indexer_spec, stride, packed[2:], scoring_config)
+            return packed
+
+        if not draft_layers:
+            return pack_groups(groups) if can_pack_indexer else groups
+
+        draft_groups = kv_cache_planning.get_kv_cache_groups(scoring_config, draft_layers)
+        return select_hisparse_groups_for_dspark(
+            scoring_config,
+            layers,
+            groups + draft_groups,
+            builder=scoring_builder,
+            pack_groups=pack_groups if can_pack_indexer or can_expand_draft else None,
+        )
 
 
 class PooledSFAHiSparseLayout(HiSparseLayout):
@@ -478,19 +520,25 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
                     name: indexer_specs[name].copy_with_new_block_size(indexer_block_size) for name in group.layer_names
                 }
                 group = replace(group, kv_cache_specs=pages, block_size=indexer_block_size)
-            elif (
-                vllm_config.cache_config.enable_prefix_caching
-                and group.layer_names[0] in mamba_layers
-                and group.block_size < indexer_block_size
-                and indexer_block_size % group.block_size == 0
-            ):
-                pages = {
-                    name: spec.copy_with_new_block_size(indexer_block_size)
-                    for name, spec in group.kv_cache_specs.items()
-                }
-                group = replace(group, kv_cache_specs=pages, block_size=indexer_block_size)
             result.append(group)
+        if vllm_config.cache_config.enable_prefix_caching:
+            return _align_recurrent_groups(result, indexer_block_size)
         return result
+
+
+def _align_recurrent_groups(groups: list[KVCacheGroup], boundary: int) -> list[KVCacheGroup]:
+    """Align recurrent checkpoints with the expanded Indexer or draft table."""
+    result = []
+    for group in groups:
+        if (
+            group.block_size < boundary
+            and boundary % group.block_size == 0
+            and isinstance(next(iter(group.kv_cache_specs.values())), MambaSpec)
+        ):
+            pages = {name: spec.copy_with_new_block_size(boundary) for name, spec in group.kv_cache_specs.items()}
+            group = replace(group, kv_cache_specs=pages, block_size=boundary)
+        result.append(group)
+    return result
 
 
 def get_hisparse_layout(
@@ -624,7 +672,7 @@ def _with_native_block_size(vllm_config: VllmConfig, block_size: int) -> VllmCon
 
 
 class _HiSparseMambaGroup(KVCacheGroup):
-    """All local groups use the native page for checkpoint alignment."""
+    """Price the decode hold at the resolved recurrent checkpoint boundary."""
 
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
         # Core can also score the selected groups with the original config.
@@ -657,10 +705,12 @@ def _uses_only_local_kv(vllm_config: VllmConfig) -> bool:
 def _uses_native_checkpoint_alignment(
     block_size: int,
     recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]],
+    draft_layers: Collection[KVCacheLayerConfig],
 ) -> bool:
+    """Draft blocks must divide the native page to preserve the Mamba checkpoint boundary."""
     return all(
         entry.manager_cls is MambaManager and entry.spec.block_size == block_size for _, entry in recurrent_buckets
-    )
+    ) and all(block_size % layer.spec.block_size == 0 for layer in draft_layers)
 
 
 def _can_pack_indexer(layout: KVCacheLayout, group: KVCacheGroup, spec: AscendSFAIndexerCacheSpec) -> bool:
@@ -679,7 +729,32 @@ def _can_pack_indexer(layout: KVCacheLayout, group: KVCacheGroup, spec: AscendSF
 
 def _blocks_per_slab(stride: int, page_bytes: int, alignment: int) -> int:
     """Each native page must start at an aligned offset within the existing slab."""
-    return next(n for n in range(stride // page_bytes, 0, -1) if stride % (n * alignment) == 0)
+    return next((n for n in range(stride // page_bytes, 1, -1) if stride % (n * alignment) == 0), 1)
+
+
+def _expand_draft_group(group: KVCacheGroup, stride: int) -> KVCacheGroup:
+    """Let DFlash own a whole slab and let AttentionGroup expand its kernel table."""
+    spec = next(iter(group.kv_cache_specs.values()))
+    if (
+        group.manager_cls is not DFlashSlidingWindowManager
+        or not isinstance(spec, AttentionSpec)
+        or spec.dtype != torch.bfloat16
+        or spec.tokens_per_state != 1
+        or spec.page_size_bytes != spec.unpadded_page_size_bytes
+        or not all(other == spec for other in group.kv_cache_specs.values())
+    ):
+        return group
+    alignment = math.lcm(spec.get_block_stride_alignment(), spec.dtype.itemsize)
+    k = _blocks_per_slab(stride, group.page_size_bytes, alignment)
+    if k == 1:
+        return group
+
+    # Distribute padding between kernel pages. Core's default MultipleOf(128)
+    # would instead align the entire shared stride to one layer's page bytes.
+    size = k * group.block_size
+    page = replace(spec, page_size_padded=None, block_stride_alignment=k * alignment).copy_with_new_block_size(size)
+    expanded = replace(group, kv_cache_specs=dict.fromkeys(group.layer_names, page), block_size=size)
+    return DSparkKVCacheGroup.from_group(expanded, draft_kernel_spec=spec)
 
 
 def _pack_indexer_group(
@@ -705,9 +780,19 @@ def _pack_indexer_group(
         block_table_block_size=group.block_size,
         block_stride_alignment=spec.get_block_stride_alignment() * blocks_per_slab,
     )
+    decode_step_tokens = 0
+    # Mirror Scheduler._decode_step_tokens for every speculative method.
+    spec_tokens = vllm_config.num_scheduled_spec_tokens
+    if spec_tokens and vllm_config.scheduler_config.scheduler_reserve_full_isl:
+        decode_step_tokens = 1 + spec_tokens + vllm_config.num_lookahead_tokens
     return PackedIndexerGroup(
         kv_cache_specs=dict.fromkeys(group.layer_names, packed_spec),
-        manager_config=IndexerManager.config(blocks_per_slab=blocks_per_slab, other_blocks=other_group_blocks),
+        manager_config=IndexerManager.config(
+            blocks_per_slab=blocks_per_slab,
+            other_blocks=other_group_blocks,
+            decode_step_tokens=decode_step_tokens,
+            max_model_len=vllm_config.model_config.max_model_len,
+        ),
         block_size=group.block_size,
         dcp_sharded=group.dcp_sharded,
         enable_kv_transfer=group.enable_kv_transfer,

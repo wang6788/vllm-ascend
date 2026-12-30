@@ -303,7 +303,7 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
 #   Why: Partial draft hits need window-aware lookup and a common attention boundary.
-#   How: Wrap grouping to select the DFlash window backport only for explicit --prefix-match-unit.
+#   How: Select the DFlash window backport for expanded HiSparse drafts or explicit --prefix-match-unit.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
 #   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #

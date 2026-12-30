@@ -19,7 +19,7 @@ pytest.importorskip(
 )
 
 import torch
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, SpeculativeConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core import kv_cache_config_builder as upstream_builder_module
@@ -31,7 +31,12 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block_from_builder,
 )
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -50,6 +55,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
@@ -98,6 +104,8 @@ def make_runtime():
 
 def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime = make_runtime()
+    runtime.scheduler_config.scheduler_reserve_full_isl = True
+    runtime.num_scheduled_spec_tokens = runtime.num_lookahead_tokens = 0
     runtime.model_config.hf_config.model_type = model_type
     runtime.model_config.hf_config.index_topk = 2048
     runtime.model_config.max_model_len = 2048
@@ -445,8 +453,19 @@ def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     ]
 
 
-@pytest.mark.parametrize("method", ["ngram", "ngram_gpu"])
-def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
+def _hybrid_speculative_config(method, model_config, num_speculative_tokens=1):
+    # Resolve Core's actual speculator type without loading a checkpoint.
+    spec = object.__new__(SpeculativeConfig)
+    spec.method = method
+    spec.custom_method = None
+    spec.num_speculative_tokens = num_speculative_tokens
+    spec.draft_model_config = model_config
+    spec.parallel_drafting = spec.speculator_config.parallel_drafting
+    return spec
+
+
+@pytest.mark.parametrize("method", ["ngram", "ngram_gpu", "suffix", "mtp", "eagle"])
+def test_hybrid_hisparse_reserves_verify_rows_without_draft_cache(method):
     runtime = make_hisparse_runtime("kimi_k31")
     specs = {
         **sparse_attention_specs(),
@@ -455,13 +474,7 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     builder = AscendKVCacheConfigBuilder()
     target_groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
 
-    runtime.speculative_config = SimpleNamespace(
-        method=method,
-        num_speculative_tokens=1,
-        max_num_new_slots_for_drafting=0,
-        parallel_drafting=False,
-        draft_model_config=runtime.model_config,
-    )
+    runtime.speculative_config = _hybrid_speculative_config(method, runtime.model_config)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
 
     host, indexer, resident, hot, *states = groups
@@ -473,37 +486,24 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     # Packing must reserve the enlarged Hot budget when admitting APC hits.
     config, inputs = _hybrid_c8_inputs()
     config.speculative_config = runtime.speculative_config
+    config.num_scheduled_spec_tokens = 1
+    config.num_lookahead_tokens = runtime.speculative_config.speculator_config.num_lookahead_tokens
     _, packed_indexer, *others = builder.get_kv_cache_groups(config, inputs)
     assert packed_indexer.blocks_per_slab == 2
     params = packed_indexer.manager_config.params
+    assert params.decode_step_tokens == 2 + config.num_lookahead_tokens
     assert params.other_blocks == sum(g.max_allocated_blocks_per_request(config) for g in others)
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    assert builder.get_kv_cache_groups(config, inputs)[1].manager_config.params.decode_step_tokens == 0
 
 
-@pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
-def test_hybrid_hisparse_rejects_draft_caches(method):
-    runtime = make_hisparse_runtime("kimi_k31")
-    specs = sparse_attention_specs()
-    specs["state"] = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
-    inputs = builder_inputs(specs)
-    inputs["draft"] = replace(inputs["main"], is_draft=True)
-    if method is not None:
-        runtime.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=1)
-
-    with pytest.raises(ValueError, match="does not support draft caches"):
+@pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu", "mtp", "eagle", "dflash"])
+def test_hybrid_hisparse_rejects_non_dspark_draft_caches(method):
+    # Even a packable BF16 window needs the DSpark K/V view binding.
+    runtime, inputs = _hybrid_dspark_inputs()
+    runtime.speculative_config = _hybrid_speculative_config(method, runtime.model_config, 3) if method else None
+    with pytest.raises(ValueError, match=rf"draft caches, got {method!r}"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-
-
-@pytest.mark.parametrize("method", ["dspark", "mtp", "eagle"])
-def test_hybrid_hisparse_rejects_other_speculative_methods(method):
-    runtime = make_hisparse_runtime("kimi_k31")
-    runtime.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=1)
-    specs = {
-        **sparse_attention_specs(),
-        "state": MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,)),
-    }
-
-    with pytest.raises(ValueError, match=rf"only supports ngram and ngram_gpu speculative decoding, got '{method}'"):
-        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
 
 
 def test_hybrid_hisparse_rejects_unsupported_attention():
@@ -676,6 +676,178 @@ def _hybrid_c8_inputs(
     return runtime, inputs
 
 
+def _hybrid_dspark_inputs(tp=8, budget=8192, depth=5, *, apc=True):
+    runtime, layers = _hybrid_c8_inputs(state_bytes=6576 * 1024 // tp, apc=apc)
+    runtime.max_in_flight_tokens = 2 * budget
+    runtime.num_scheduled_spec_tokens = runtime.num_lookahead_tokens = 3
+    runtime.speculative_config = _hybrid_speculative_config("dspark", runtime.model_config, num_speculative_tokens=3)
+    spec = SlidingWindowSpec(
+        block_size=128, num_kv_heads=16 // tp, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+    )
+    draft = DFlashSlidingWindowManager.layer_config(
+        spec, sliding_window=2048, num_speculative_tokens=3, num_lookahead_tokens=3, max_in_flight_steps=2
+    )
+    layers.update(dict.fromkeys((f"draft.{i}" for i in range(depth)), replace(draft, is_draft=True)))
+    return runtime, layers
+
+
+@pytest.mark.parametrize(
+    "tp,budget,depth,stride_kib,index_pages,draft_size,draft_blocks",
+    [
+        (1, 2048, 5, 6642, 16, 256, 26),
+        (2, 8192, 5, 3362, 8, 256, 30),
+        (4, 8192, 5, 1968, 4, 384, 21),
+        (8, 2048, 5, 902, 2, 256, 26),
+        (8, 8192, 5, 984, 2, 384, 21),
+        (16, 2048, 5, 492, 1, 384, 18),
+        (8, 8192, 9, 984, 2, 384, 21),
+    ],
+)
+def test_hybrid_dspark_expands_draft_and_kda(tp, budget, depth, stride_kib, index_pages, draft_size, draft_blocks):
+    runtime, layers = _hybrid_dspark_inputs(tp, budget, depth)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    indexer, draft = groups[1], groups[-1]
+    assert _pool_bytes_per_block_from_builder(builder, runtime, groups) == stride_kib * 1024
+    assert getattr(indexer, "blocks_per_slab", 1) == index_pages
+    drafts = [g for g in groups if getattr(g, "draft_prefix_only", False)]
+    assert [name for g in drafts for name in g.layer_names] == [f"draft.{i}" for i in range(depth)]
+    assert all(issubclass(g.manager_cls, DFlashSlidingWindowManager) for g in drafts)
+    assert all(g.max_allocated_blocks_per_request(runtime) == draft_blocks for g in drafts)
+    assert draft.max_num_blocks_per_req(runtime) == (131072 + draft_size - 1) // draft_size
+    assert indexer.max_num_blocks_per_req(runtime) == 1024
+    states = [g for g in groups if g.manager_cls is MambaManager]
+    assert states and all(g.max_allocated_blocks_per_request(runtime) == 2 for g in states)
+    for group in states + drafts:
+        assert group.block_size == draft_size
+        assert all(spec.block_size == draft_size for spec in group.kv_cache_specs.values())
+    config = KVCacheConfig(1, [], groups)
+    sizes = resolve_kv_cache_block_sizes(config, runtime)
+    assert sizes == (draft_size, 128)
+    assert resolve_cache_hit_alignment_tokens(config, runtime, *sizes) == 128
+    if index_pages > 1:
+        assert indexer.manager_config.params.other_blocks == sum(
+            g.max_allocated_blocks_per_request(runtime) for g in groups[2:]
+        )
+
+
+@pytest.mark.parametrize("draft_block_size, kda_blocks", [(128, 2), (256, 3)])
+def test_hybrid_dspark_preserves_ordinary_sliding_window_manager(draft_block_size, kda_blocks):
+    runtime, layers = _hybrid_dspark_inputs(depth=1)
+    runtime.cache_config.block_size = 1536
+    window = SlidingWindowManager.config(sliding_window=2048)
+    draft = layers["draft.0"]
+    layers["draft.0"] = replace(draft, manager_config=window, spec=replace(draft.spec, block_size=draft_block_size))
+
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layers)
+    assert groups[-1].manager_config == window
+    # A wider draft block changes the checkpoint boundary, but not the Resident tail.
+    assert resolve_kv_cache_block_sizes(KVCacheConfig(1, [], groups), runtime)[0] == draft_block_size
+    assert groups[-2].max_allocated_blocks_per_request(runtime) == kda_blocks
+    assert groups[2].max_allocated_blocks_per_request(runtime) == 130
+    assert getattr(groups[1], "blocks_per_slab", 1) == (2 if draft_block_size == 128 else 1)
+
+
+def test_hybrid_dspark_scores_expanded_draft_candidates():
+    # Eight layers fit in one group, but only one page fits per block.
+    # Two equal groups can use a common 384-token table. KDA needs no checkpoint with APC off.
+    runtime, layers = _hybrid_dspark_inputs(depth=8, apc=False)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    assert _pool_bytes_per_block_from_builder(builder, runtime, groups) == 984 * 1024
+    drafts = [g for g in groups if getattr(g, "draft_prefix_only", False)]
+    assert [(len(g.layer_names), g.max_allocated_blocks_per_request(runtime)) for g in drafts] == [(4, 21), (4, 21)]
+    assert all(g.block_size == 128 for g in groups if g.manager_cls is MambaManager)
+
+
+def test_hybrid_dspark_regroups_a_wide_draft_before_packing():
+    runtime, layers = _hybrid_dspark_inputs(depth=18)
+    runtime.cache_config.block_size = 1536
+    builder = AscendKVCacheConfigBuilder()
+    # The provisional layout only needs compatible block tables.
+    runtime.cache_config.kv_cache_layout = None
+    provisional = builder.get_kv_cache_groups(runtime, layers)
+    assert len(provisional[-1].layer_names) == 18
+
+    runtime.cache_config.kv_cache_layout = KVCacheLayout.BLHNC
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    # A single 1152 KiB draft group widens every block. DSpark splits it
+    # into 15 + 3 layers, and only the smaller group has room for more pages.
+    assert _pool_bytes_per_block_from_builder(builder, runtime, groups) == 984 * 1024
+    first, last = groups[-2:]
+    assert first.layer_names + last.layer_names == provisional[-1].layer_names
+    assert len(first.layer_names) == 15 and first.manager_cls is DFlashSlidingWindowManager
+    assert first.block_size == 128 and last.block_size == 512
+    assert all(g.block_size == 512 for g in groups if g.manager_cls is MambaManager)
+    assert runtime.cache_config.block_size == 1536
+
+
+def test_hybrid_dspark_binds_packed_draft_planes(monkeypatch):
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.hisparse import layout as hisparse_layout
+
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+    from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace, prepare_ascend_kernel_block_sizes
+
+    runtime, layers = _hybrid_dspark_inputs()
+    for name, layer in layers.items():
+        if layer.is_draft:
+            layers[name] = replace(layer, spec=replace(layer.spec, block_stride_alignment=MultipleOf(128)))
+    monkeypatch.setattr(hisparse_layout, "use_shared_hisparse_host_pool", lambda _: False)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    assert config.dspark_draft_only_group_ids == (len(groups) - 1,)
+    draft = groups[-1]
+    unmarked = replace(draft, draft_prefix_only=False)
+    projected = builder_module._annotate_dspark_groups([unmarked], layers)[0].for_layers(["draft.0"])
+    assert projected.draft_prefix_only and projected.manager_config == draft.manager_config
+    assert projected.draft_kernel_spec == layers["draft.0"].spec
+    tensor = next(t for t in config.kv_cache_tensors if "draft.0" in t.layers)
+    tensor = replace(tensor, offset=1024)
+    device = KVCacheConfig(3, [tensor], [draft], kv_cache_layout="BLHNC")
+    backing = torch.zeros(tensor.size + 256, dtype=torch.int8)
+    slab = backing[256:]
+    attn = AttentionGroup(AscendFlashAttentionBackend, draft.layer_names, draft.kv_cache_specs["draft.0"], 0)
+    sizes = prepare_ascend_kernel_block_sizes(device, [[attn]])
+    assert sizes == [384] and tensor.block_stride == 984 * 1024
+    runtime.parallel_config.prefill_context_parallel_size = 1
+    runtime.scheduler_config.max_num_seqs = 2
+    # Exercise Core's table allocation and expansion without constructing NPU metadata.
+    metadata_builder = Mock(requires_block_table_width=False)
+    monkeypatch.setattr(AscendFlashAttentionBackend, "get_builder_cls", lambda: metadata_builder)
+    attn.create_metadata_builders(runtime, slab.device, sizes[0], num_metadata_builders=1, kv_cache_group=draft)
+    assert attn.kernel_block_size == metadata_builder.call_args.args[0].block_size == 128
+    assert attn.map_to_kernel_block_table(torch.tensor([[2, 1]], dtype=torch.int32)).tolist() == [[6, 7, 8, 3, 4, 5]]
+    caches = allocate_kv_cache(
+        device, slab.device, KVCacheLayout.BLHNC, kernel_block_sizes=sizes, allocate=lambda _: slab
+    )
+    context = {
+        name: SimpleNamespace(get_attn_backend=lambda: AscendFlashAttentionBackend) for name in draft.layer_names
+    }
+    prepare_hisparse_cache_views(device, caches, context)
+    for i, name in enumerate(draft.layer_names):
+        context[name].kv_cache = caches[name]
+        key, value = caches[name]
+        assert key.shape == value.shape == (9, 128, 2, 64)
+        for j in range(9):
+            start = slab.data_ptr() + tensor.offset + i * 64 * 1024 + j * 328 * 1024
+            assert key[j].data_ptr() == start
+            assert value[j].data_ptr() == start + 32 * 1024
+            if hasattr(caches, "memory"):
+                span = caches.memory.layer_spans[name][j % 3]
+                assert caches.memory.span_view(span, 3)[j // 3].data_ptr() == start
+    _check_packed_zeroing(AscendFlashAttentionBackend, draft, caches, context, 3)
+    for key, value in caches.values():
+        key[3:6].fill_(1)
+        value[3:6].fill_(2)
+    copy_kv_cache_blocks_inplace(caches.values(), 3, [KVCacheBlockCopy(1, 2)])
+    for key, value in caches.values():
+        assert key[6:9].eq(1).all() and value[6:9].eq(2).all()
+        assert not key[:3].any() and not value[:3].any()
+
+
 @pytest.mark.parametrize(
     "dtype, state_bytes, apc, in_flight, pages, stride_kib",
     [
@@ -838,12 +1010,16 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
                 assert caches.memory.span_view(span, config.num_blocks)[2].data_ptr() == key[10 + j].data_ptr()
         context[name].kv_cache = caches[name]
 
-    # A physical ID must select every key and scale page in that slab.
+    _check_packed_zeroing(AscendHiSparseIndexerBackend, indexer, caches, context, config.num_blocks)
+
+
+def _check_packed_zeroing(backend, group, caches, context, num_blocks):
+    # A physical ID must select all components of every logical page in that slab.
     from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
-    pages = indexer.blocks_per_slab
-    group = AttentionGroup(AscendHiSparseIndexerBackend, indexer.layer_names, spec, 0)
-    zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [group], [indexer.block_size], context, config.num_blocks)
+    pages = next(iter(caches.values()))[0].shape[0] // num_blocks
+    attn = AttentionGroup(backend, group.layer_names, next(iter(group.kv_cache_specs.values())), 0)
+    zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [attn], [group.block_size], context, num_blocks)
     actual = set()
     for component in zeroer._zeroers:
         addrs, strides, sizes = component._meta[:3]

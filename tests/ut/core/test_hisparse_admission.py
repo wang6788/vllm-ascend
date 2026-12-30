@@ -4,6 +4,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from inspect import signature
 from types import SimpleNamespace
 
 import pytest
@@ -124,14 +125,14 @@ def _cache_configs(
     return config, cache
 
 
-def _cache_manager(config, cache, *, enable_caching=False, enable_kv_cache_events=False):
-    block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+def _cache_manager(config, cache, *, block_size=None, enable_caching=False, enable_kv_cache_events=False):
+    block_size = block_size or get_group_layout(cache.kv_cache_groups[0]).block_size
     scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
-        hash_block_size=block_size,
+        hash_block_size=cache.hash_block_size or block_size,
         max_in_flight_tokens=config.max_in_flight_tokens,
         enable_caching=enable_caching,
         enable_kv_cache_events=enable_kv_cache_events,
@@ -408,27 +409,28 @@ def test_hisparse_slab_padding_is_idempotent():
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
 
 
-def _packed_cache_manager(slab_budget, in_flight=1024):
+def _packed_cache_manager(slab_budget, in_flight=1024, *, dspark=False):
     from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
 
-    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
+    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs, _hybrid_dspark_inputs
 
     register_all_kvcache_specs(None)
-    runtime, inputs = _hybrid_c8_inputs()
+    runtime, inputs = _hybrid_dspark_inputs(budget=in_flight // 2) if dspark else _hybrid_c8_inputs()
     runtime.max_in_flight_tokens = in_flight
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
     assert groups[1].blocks_per_slab == 2
     reserved = groups[1].manager_config.params.other_blocks
     # KDA states, Resident pages including the pinned tail, and Hot buffers.
-    assert reserved == 69 * 2 + 3 * (in_flight // 128 + 2) + 3 * 32
+    if not dspark:
+        assert reserved == 69 * 2 + 3 * (in_flight // 128 + 2) + 3 * 32
     num_blocks = 1 + reserved + slab_budget
     config = KVCacheConfig(num_blocks, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
     block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
-    assert block_size == hash_size == groups[0].block_size == 128
+    assert hash_size == groups[0].block_size == 128
     config.hash_block_size = hash_size
     config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(config, runtime, block_size, hash_size)
     config.needs_kv_cache_zeroing = True
-    return _cache_manager(runtime, config, enable_caching=True, enable_kv_cache_events=True)
+    return _cache_manager(runtime, config, block_size=block_size, enable_caching=True, enable_kv_cache_events=True)
 
 
 def _packed_request(req_id, length=4096):
@@ -463,18 +465,25 @@ def test_packed_indexer_reset_waits_for_write_back():
     assert manager.get_computed_blocks(second)[1] == 0
 
 
-def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
-    manager = _packed_cache_manager(17, in_flight=2048)
+def _cache_packed_prompt(manager, first, chunks=(2048, 1920, 128)):
     coordinator = get_hisparse_coordinator(manager)
-    # Replay the 2048-token scheduler budget. Ascend KDA only emits state
-    # at chunk ends, so there is no checkpoint at the 256-token grid's 3840.
-    first = _packed_request("first")
-    for chunk in (2048, 1920, 128):
+    for chunk in chunks:
         completed = _prefill_chunk(manager, coordinator, first, chunk)
         coordinator.update_transfers(completed, completed)
-    first_ids = manager.get_block_ids(first.request_id)[1]
+        # As in the scheduler, release both endpoints once the copy completes.
+        _, pins = manager.take_kv_cache_block_copies()
+        manager.block_pool.free_blocks(pins)
+    ids = manager.get_block_ids(first.request_id)
     manager.free(first)
     manager.new_step_starts()
+    return ids
+
+
+def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
+    manager = _packed_cache_manager(17, in_flight=2048)
+    # KDA only emits state at chunk ends, so there is no checkpoint at 3840.
+    first = _packed_request("first")
+    first_ids = _cache_packed_prompt(manager, first)[1]
     # For 34 logical pages, a one-page hit needs 18 slabs but all 32 cached
     # pages plus two new ones fit in 17. Losing the last KDA checkpoint
     # shortens the hit to 31 pages, which would need 18 slabs again.
@@ -637,3 +646,128 @@ def test_packed_indexer_shared_tail_allocation_and_delayed_free():
     assert pool.device.get_num_free_blocks() == free - 1
     pool.device.free_blocks(held)
     assert pool.device.get_num_free_blocks() == free
+
+
+def _admit_dspark(manager, request, expected_hit):
+    computed, hit, _ = manager.get_computed_blocks(request)
+    assert hit == expected_hit
+    remaining = request.num_tokens - hit
+    # v0.36.0 does not include the first verification step in the admission API.
+    extra = (
+        {"num_decode_step_tokens": 7}
+        if "num_decode_step_tokens" in signature(manager.allocate_slots).parameters
+        else {}
+    )
+    return manager.allocate_slots(
+        request, remaining, hit, computed, num_lookahead_tokens=3, full_sequence_must_fit=True, **extra
+    )
+
+
+def test_packed_dspark_draft_does_not_require_a_packed_indexer():
+    from tests.ut.core.test_kv_cache_config_builder import _hybrid_dspark_inputs
+
+    register_all_kvcache_specs(None)
+    runtime, layers = _hybrid_dspark_inputs()
+    runtime.cache_config.block_size = 1536
+    layer = layers["indexer.1"]
+    layers["indexer.1"] = replace(layer, spec=replace(layer.spec, dtype=torch.int8, scale_dtype=torch.float16))
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    assert groups[1].manager_cls is FullAttentionManager
+    assert groups[-1].block_size == groups[-2].block_size == 384
+    assert groups[-2].max_allocated_blocks_per_request(runtime) == 2
+    assert groups[2].max_allocated_blocks_per_request(runtime) == 130
+
+    runtime.kv_transfer_config = _transfer_config("OffloadingConnector")
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    assert groups[-1].block_size == groups[-2].block_size == 128
+    assert groups[2].max_allocated_blocks_per_request(runtime) == 128
+
+
+def test_packed_dspark_short_prompt_admission():
+    manager = _packed_cache_manager(64, in_flight=16384, dspark=True)
+    draft = manager.coordinator.single_type_managers[-1]
+    assert draft.get_num_blocks_to_reserve("cold", 1024) == 3
+
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - 334)
+    _cache_packed_prompt(manager, _packed_request("seed", 384), (384,))
+    req = _packed_request("branch", 1900)
+    computed, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 384 and len(computed.blocks[-1]) == 1
+    # Each draft table entry now owns one full device block.
+    assert draft.get_num_blocks_to_reserve("branch", 1907) == 5
+
+    # At 334 free blocks the request is one block short. With 335 it
+    # fits exactly, including the first verification step.
+    assert _admit_dspark(manager, req, hit) is None
+    pool.free_blocks([held.pop()])
+    assert _admit_dspark(manager, req, hit) is not None
+    assert pool.get_num_free_blocks() == 0
+    assert draft.get_num_blocks_to_reserve("branch", 1907) == 0
+    req.num_computed_tokens = 1900
+    coordinator = get_hisparse_coordinator(manager)
+    coordinator.advance_scheduled([("branch", 1900)])
+    done = {t.transfer_id: 1 for t in coordinator.build_transfer_command().page_transfers}
+    coordinator.update_transfers(done, done)
+    req.append_output_token_ids(77)
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, 4, num_lookahead_tokens=3) is not None
+    manager.free(req)
+    pool.free_blocks(held)
+
+
+def test_packed_dspark_reuses_only_the_cached_window():
+    manager = _packed_cache_manager(24, in_flight=16384, dspark=True)
+    draft = manager.coordinator.single_type_managers[-1]
+    pool = manager.block_pool
+    assert draft.block_pool is pool and draft.block_size == 384
+    free = pool.get_num_free_blocks()
+    draft_ids = _cache_packed_prompt(manager, _packed_request("first"))[-1]
+    second = _packed_request("second")
+    assert _admit_dspark(manager, second, 3968) is not None
+    ids = manager.get_block_ids("second")[-1]
+    # The window starts at 2049. Five full blocks precede it, five are
+    # shared and the final 128-token hit needs a private writable copy.
+    assert ids[:5] == [0] * 5 and ids[5:10] == draft_ids[5:10]
+    assert len(ids) == 11 and ids[10] != draft_ids[10]
+    copies, pins = manager.take_kv_cache_block_copies()
+    assert any(c.src_block_id == draft_ids[10] and c.dst_block_id == ids[10] for c in copies)
+    pool.free_blocks(pins)
+    manager.free(second)
+    assert pool.get_num_free_blocks() == free
+    assert manager.reset_prefix_cache()
+
+
+def test_packed_dspark_reserves_first_verify_step():
+    manager = _packed_cache_manager(3, dspark=True)
+    # Supply both KDA checkpoints. The fourth cached page occupies the
+    # sibling of the last matching page, so a branch cannot overwrite it.
+    _cache_packed_prompt(manager, _packed_request("first", 512), (384, 128))
+    _cache_packed_prompt(manager, _packed_request("checkpoint", 256), (256,))
+    assert manager.get_computed_blocks(_packed_request("short", 385))[1] == 384
+
+    # At 640 + 7 tokens, reusing 384 would need four Indexer slabs.
+    branch = _packed_request("branch", 640)
+    branch.block_hashes[3:] = [b"x", b"y"]
+    assert _admit_dspark(manager, branch, 256) is not None
+    manager.free(branch)
+
+
+def test_expanded_dspark_streaming_admission():
+    manager = _packed_cache_manager(64, in_flight=16384, dspark=True)
+    draft = manager.coordinator.single_type_managers[-1]
+    pool = manager.block_pool
+    free = pool.get_num_free_blocks()
+    assert draft.max_admission_blocks_per_request == 21
+    # Two in-flight tails can overlap a committed prefix. Recycle only
+    # complete 384-token blocks behind the processed sliding window.
+    for processed, end in [(0, 6145), (6145, 14336), (6145, 22528), (14336, 30720)]:
+        draft.remove_skipped_blocks("stream", processed)
+        before = pool.get_num_free_blocks()
+        need = draft.get_num_blocks_to_allocate("stream", end + 3, [], processed, processed, end)
+        draft.allocate_new_blocks("stream", end + 3, end)
+        assert before - pool.get_num_free_blocks() == need == len(draft.take_new_block_ids())
+        assert free - pool.get_num_free_blocks() <= draft.max_admission_blocks_per_request
+    pool.free_blocks(draft.pop_blocks_for_free("stream"))
+    assert pool.get_num_free_blocks() == free

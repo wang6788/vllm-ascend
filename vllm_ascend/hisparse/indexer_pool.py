@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Local HiSparse pages backed by the shared device BlockPool.
+"""Local HiSparse Indexer pages backed by the shared device BlockPool.
 
 TODO: Switch to Core once per-group blocks_per_slab covers admission,
 prefix reuse, eviction and zeroing (vllm-project/vllm#71224). Keep the Ascend
@@ -15,7 +15,10 @@ from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+)
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -31,7 +34,9 @@ class PackedIndexerGroup(KVCacheGroup):
 
     @property
     def blocks_per_slab(self) -> int:
-        return self.manager_config.params.blocks_per_slab
+        params = self.manager_config.params
+        assert isinstance(params, IndexerManager.Params)
+        return params.blocks_per_slab
 
 
 class _PackedPagePool(SharedEventQueueBlockPool):
@@ -151,6 +156,8 @@ class IndexerManager(SingleTypeKVCacheManager):
         blocks_per_slab: int
         # Per-request device blocks budgeted for all other device groups.
         other_blocks: int
+        decode_step_tokens: int
+        max_model_len: int
 
     block_pool: _PackedPagePool
 
@@ -163,6 +170,7 @@ class IndexerManager(SingleTypeKVCacheManager):
         cls, config: ManagerConfig, block_size: int, dcp_sharded: bool, vllm_config: VllmConfig
     ) -> int:
         pages = super().max_allocated_blocks_per_request(config, block_size, dcp_sharded, vllm_config)
+        assert isinstance(config.params, cls.Params)
         return cdiv(pages, config.params.blocks_per_slab)
 
     @classmethod
@@ -171,7 +179,7 @@ class IndexerManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: _PackedPagePool,
+        block_pool: BlockPool,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -193,8 +201,13 @@ class IndexerManager(SingleTypeKVCacheManager):
         # vLLM #71224, check whether this request fits on its own, leaving
         # the other device groups their full planned budget.
         # Exclude the null block. Even a fully fragmented hit uses at most one slab per page.
-        slab_budget = block_pool.device.num_gpu_blocks - 1 - manager_config.params.other_blocks
-        total_pages = cdiv(num_request_tokens or max_length + 1, block_size)
+        assert isinstance(block_pool, _PackedPagePool)
+        params = manager_config.params
+        assert isinstance(params, cls.Params)
+        slab_budget = block_pool.device.num_gpu_blocks - 1 - params.other_blocks
+        # Match full-sequence admission, including the first speculative step.
+        tokens = (num_request_tokens or max_length + 1) + params.decode_step_tokens
+        total_pages = cdiv(min(tokens, params.max_model_len), block_size)
         if not length or total_pages <= slab_budget:
             return hits, length
         # A longer hit can cost less when it reuses another page in a

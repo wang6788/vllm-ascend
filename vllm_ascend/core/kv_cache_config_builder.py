@@ -12,7 +12,7 @@ no longer needs a monkey patch for these decisions.
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import fields, replace
 from typing import cast
 
 from vllm.config import VllmConfig
@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.dspark import DSparkKVCacheGroup as _DSparkKVCacheGroup
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
@@ -112,14 +113,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-
-
-@dataclass
-class _DSparkKVCacheGroup(KVCacheGroup):
-    # Keep global ownership when Core projects the group onto a PP rank.
-    draft_prefix_only: bool = field(default=False, compare=False)
-    resident_context: bool = field(default=False, compare=False)
-    backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 def _select_layout_policy(layers: Iterable[KVCacheLayerConfig]):
@@ -513,14 +506,19 @@ def _annotate_dspark_groups(groups, layer_configs):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
 
     resident_groups = set(resident_mla_context_group_ids(groups))
-    return [
-        _DSparkKVCacheGroup(
-            **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
-            resident_context=i in resident_groups,
-        )
-        for i, group in enumerate(groups)
-    ]
+    draft_names = {name for name, layer in layer_configs.items() if layer.is_draft}
+    annotated = []
+    for i, group in enumerate(groups):
+        draft = draft_names.issuperset(group.kv_cache_specs)
+        resident = i in resident_groups
+        if type(group) is KVCacheGroup:
+            group = _DSparkKVCacheGroup.from_group(group, draft_prefix_only=draft, resident_context=resident)
+        elif draft or resident:
+            # Preserve specialized admission methods and metadata across for_layers().
+            # A specialized DSpark group must declare these fields.
+            group = replace(group, draft_prefix_only=draft, resident_context=resident)
+        annotated.append(group)
+    return annotated
 
 
 def _get_native_replicated_draft_pools(groups):
@@ -723,9 +721,11 @@ def _attach_transfer_and_speculation_metadata(
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups
-        kv_cache_config.dspark_context_group_ids = tuple(i for i, group in enumerate(groups) if group.resident_context)
+        kv_cache_config.dspark_context_group_ids = tuple(
+            i for i, group in enumerate(groups) if getattr(group, "resident_context", False)
+        )
         kv_cache_config.dspark_draft_only_group_ids = tuple(
-            i for i, group in enumerate(groups) if group.draft_prefix_only
+            i for i, group in enumerate(groups) if getattr(group, "draft_prefix_only", False)
         )
         kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)

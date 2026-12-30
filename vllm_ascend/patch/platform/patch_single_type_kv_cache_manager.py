@@ -95,12 +95,14 @@ if not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
     @wraps(_native_get_groups)
     def _get_kv_cache_groups(self, vllm_config, *args, **kwargs):
         groups = _native_get_groups(self, vllm_config, *args, **kwargs)
-        # An inferred GCD can equal an explicit unit. Only opt in for this engine's explicit setting.
-        cache_config = getattr(vllm_config, "cache_config", None)
-        if getattr(cache_config, "prefix_match_unit", None) is not None:
-            for group in groups:
-                if group.manager_cls is DFlashSlidingWindowManager:
-                    group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
+        # Expanded HiSparse drafts must still hit the native prompt boundary.
+        # Other layouts only opt in for an explicit unit, never an inferred GCD.
+        cache = getattr(vllm_config, "cache_config", None)
+        explicit = getattr(cache, "prefix_match_unit", None) is not None
+        for group in groups:
+            expanded = getattr(group, "draft_kernel_spec", None) is not None and cache.enable_prefix_caching
+            if group.manager_cls is DFlashSlidingWindowManager and (explicit or expanded):
+                group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
         return groups
 
     AscendKVCacheConfigBuilder.get_kv_cache_groups = _get_kv_cache_groups  # type: ignore[method-assign]

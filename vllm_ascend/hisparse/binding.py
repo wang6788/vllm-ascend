@@ -28,6 +28,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.hisparse.dspark import DSparkKVCacheGroup
 from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
@@ -126,13 +127,16 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
-    _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     packed_pages = {}
     for group in kv_cache_config.kv_cache_groups:
         params = group.manager_config.params
         if isinstance(params, IndexerManager.Params):
             for name, spec in group.kv_cache_specs.items():
                 packed_pages[name] = (spec, params.blocks_per_slab)
+        elif isinstance(group, DSparkKVCacheGroup) and group.draft_kernel_spec is not None:
+            native = group.draft_kernel_spec
+            for name in group.layer_names:
+                packed_pages[name] = (native, group.block_size // native.block_size)
     # vLLM 0.36.0 returns a plain dict without per-layer spans.
     cache_views: KVCacheViews | None = None
     if packed_pages and hasattr(kv_caches, "memory"):
@@ -140,11 +144,12 @@ def prepare_hisparse_cache_views(
     layer_spans = cache_views.memory.layer_spans.copy() if cache_views is not None else None
     if packed_pages:
         _split_packed_pages(kv_cache_config, prepared_caches, packed_pages, layer_spans)
+    _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
     _bind_packed_window_views(kv_cache_config, prepared_caches, forward_context)
     kv_caches.update(prepared_caches)
     if cache_views is not None:
-        # The manager and kernel already use the same native block size.
+        # Keep the manager geometry and publish the non-contiguous kernel spans.
         cache_views.memory = replace(cache_views.memory, layer_spans=layer_spans)
     for tensor in reserved:
         tensor.size = tensor.logical_size
@@ -309,11 +314,7 @@ def _split_packed_pages(
     packed_pages: Mapping[str, tuple[KVCacheSpec, int]],
     layer_spans: dict | None,
 ) -> None:
-    """Expose each slab as consecutive native pages addressed by the group block table.
-
-    Each logical block ID indexes one kernel page. Packing changes the byte
-    stride between pages and leaves the token count per table entry unchanged.
-    """
+    """Expose kernel pages for Indexer page IDs and expanded DFlash block tables."""
     layout = KVCacheLayout[config.kv_cache_layout or "BLHNC"]
     for tensor in config.kv_cache_tensors:
         first_layer = tensor.layers[0]
@@ -540,7 +541,7 @@ def _bind_dspark_views(
             block_stride = cache.stride(0)
             span = (blocks - 1) * block_stride + heads * tokens * width
             # Reinterpret the original slab at the same offset and page stride.
-            raw = cache.as_strided((span,), (1,)).view(torch.int8)
+            raw = cache.as_strided((span,), (1,))
             head_sizes = (spec.head_size, spec.head_size_v)
             shapes = (
                 tuple((blocks, tokens, heads, head_size) for head_size in head_sizes)
