@@ -107,9 +107,7 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
-    runtime.parallel_config = SimpleNamespace(
-        decode_context_parallel_size=1, max_dcp_size=1, prefill_context_parallel_size=1
-    )
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     runtime.cache_config = SimpleNamespace(
         kv_cache_layout=layout,
         block_size=128,
@@ -247,7 +245,13 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_si
     config.cache_config.prefix_match_unit = None
     config.kv_transfer_config = None
     config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, qk_rope_head_dim=0, index_topk=2048)
-    config.parallel_config.pipeline_parallel_size = config.parallel_config.data_parallel_size = 1
+    config.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        max_dcp_size=1,
+    )
     config.compilation_config = SimpleNamespace(static_forward_context={})
     monkeypatch.setattr(kv_cache, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
