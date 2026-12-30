@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
@@ -363,14 +364,17 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             alignment,
         )
 
-        # Local Resident and recurrent budgets apply even if only one Indexer page fits.
-        can_pack_indexer = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
-            vllm_config, indexer_group, indexer_spec, recurrent_buckets
+        cache = vllm_config.cache_config
+        local_kv_only = _uses_only_local_kv(vllm_config)
+        native_alignment = source_group.block_size == indexer_group.block_size and (
+            not cache.enable_prefix_caching
+            or _uses_native_checkpoint_alignment(indexer_group.block_size, recurrent_buckets)
         )
-        resident_group_cls = _LocalResidentGroup if can_pack_indexer else KVCacheGroup
+        # Resident keeps its active tail even when the Indexer falls back to single pages.
+        resident_group_cls = _LocalResidentGroup if local_kv_only else KVCacheGroup
         recurrent_group_cls: type[KVCacheGroup] = KVCacheGroup
         scoring_config = vllm_config
-        if can_pack_indexer and vllm_config.cache_config.enable_prefix_caching:
+        if local_kv_only and cache.enable_prefix_caching and native_alignment:
             recurrent_group_cls = _HiSparseMambaGroup
             scoring_config = _with_native_block_size(vllm_config, indexer_group.block_size)
 
@@ -388,7 +392,8 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 scoring_builder, scoring_config, groups
             ),
         )
-        if can_pack_indexer:
+        layout = cache.get_resolved_kv_cache_layout()
+        if local_kv_only and native_alignment and _can_pack_indexer(layout, indexer_group, indexer_spec):
             # Packing must not widen the selected stride and increase recurrent padding.
             stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
             groups[1] = _pack_indexer_group(indexer_group, indexer_spec, stride, groups[2:], scoring_config)
@@ -626,8 +631,8 @@ class _HiSparseMambaGroup(KVCacheGroup):
         return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
 
 
-def _kv_transfer_allows_page_packing(vllm_config: VllmConfig) -> bool:
-    """Check whether KV transfer is compatible with packed logical pages."""
+def _uses_only_local_kv(vllm_config: VllmConfig) -> bool:
+    """External KV imports have separate Resident admission and require physical block IDs."""
     transfer = vllm_config.kv_transfer_config
     if transfer is None:
         return True
@@ -649,22 +654,18 @@ def _kv_transfer_allows_page_packing(vllm_config: VllmConfig) -> bool:
     return connector.get_num_new_matched_tokens is HiSparseConnector.get_num_new_matched_tokens
 
 
-def _can_pack_indexer(
-    vllm_config: VllmConfig,
-    group: KVCacheGroup,
-    spec: AscendSFAIndexerCacheSpec,
+def _uses_native_checkpoint_alignment(
+    block_size: int,
     recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]],
 ) -> bool:
-    cache = vllm_config.cache_config
-    # _HiSparseMambaGroup budgets checkpoints on the native page boundary.
-    if cache.enable_prefix_caching and any(
-        entry.manager_cls is not MambaManager or entry.spec.block_size != group.block_size
-        for _, entry in recurrent_buckets
-    ):
-        return False
+    return all(
+        entry.manager_cls is MambaManager and entry.spec.block_size == block_size for _, entry in recurrent_buckets
+    )
+
+
+def _can_pack_indexer(layout: KVCacheLayout, group: KVCacheGroup, spec: AscendSFAIndexerCacheSpec) -> bool:
     # Each block holds contiguous layer pages. C8 has one head, so both
     # BLHNC and BLNHC store the same rows within a page.
-    layout = cache.get_resolved_kv_cache_layout()
     if not (layout.is_block_outermost and layout.is_block_compact):
         return False
     # Packing replaces the manager and uses one native C8 spec for all layers.
@@ -673,7 +674,6 @@ def _can_pack_indexer(
         and spec.cache_sparse_li_c8
         and spec.indexer_cp_size == spec.tokens_per_state == 1
         and all(other == spec for other in group.kv_cache_specs.values())
-        and _kv_transfer_allows_page_packing(vllm_config)
     )
 
 

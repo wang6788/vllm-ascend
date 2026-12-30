@@ -711,13 +711,20 @@ def test_hybrid_hisparse_skips_packing_for_non_native_rows(overrides):
 
 
 def test_hybrid_hisparse_preserves_mixed_indexer_formats():
-    runtime, inputs = _hybrid_c8_inputs()
+    runtime, inputs = _hybrid_c8_inputs(max_len=16_384)
+    runtime.max_in_flight_tokens = 8192
+    runtime.cache_config.block_size = 1536
     layer = inputs["indexer.1"]
     inputs["indexer.1"] = replace(layer, spec=replace(layer.spec, dtype=torch.int8, scale_dtype=torch.float16))
-    indexer = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)[1]
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    indexer = groups[1]
     assert indexer.manager_cls is FullAttentionManager
     assert indexer.kv_cache_specs["indexer.0"].dtype == torch.float8_e4m3fn
     assert indexer.kv_cache_specs["indexer.1"].dtype == torch.int8
+    # The single-page fallback still scores the native KDA checkpoints and Resident tail.
+    assert groups[-1].max_allocated_blocks_per_request(runtime) == 2
+    assert groups[2].max_allocated_blocks_per_request(runtime) == 66
+    assert _get_kv_cache_bytes_per_block(groups[1:], KVCacheLayout.BLHNC) == 984 * 1024
 
 
 @pytest.mark.parametrize(
