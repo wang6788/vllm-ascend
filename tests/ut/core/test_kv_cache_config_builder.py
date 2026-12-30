@@ -469,11 +469,10 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     # Packing must reserve the enlarged Hot budget when admitting APC hits.
     config, inputs = _hybrid_c8_inputs()
     config.speculative_config = runtime.speculative_config
-    _, ngram_indexer, *others = builder.get_kv_cache_groups(config, inputs)
-    assert ngram_indexer.blocks_per_slab == 2
-    assert ngram_indexer.manager_config.params.other_blocks == sum(
-        g.max_allocated_blocks_per_request(config) for g in others
-    )
+    _, packed_indexer, *others = builder.get_kv_cache_groups(config, inputs)
+    assert packed_indexer.blocks_per_slab == 2
+    params = packed_indexer.manager_config.params
+    assert params.other_blocks == sum(g.max_allocated_blocks_per_request(config) for g in others)
 
 
 @pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
@@ -796,7 +795,7 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     caches = allocate_kv_cache(device, torch.device("cpu"), layout, allocate=lambda _: backing[256:])
     context = {name: SimpleNamespace() for name in indexer.layer_names}
     bad_tensor = replace(tensor, block_stride=tensor.block_stride + 128)
-    with pytest.raises(ValueError, match="packed HiSparse Indexer block stride"):
+    with pytest.raises(ValueError, match="packed HiSparse block stride"):
         prepare_hisparse_cache_views(replace(device, kv_cache_tensors=[bad_tensor]), caches, context)
     if hasattr(caches, "memory"):
         spans = caches.memory.layer_spans
@@ -831,6 +830,7 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
     # A physical ID must select every key and scale page in that slab.
     from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
+    pages = indexer.blocks_per_slab
     group = AttentionGroup(AscendHiSparseIndexerBackend, indexer.layer_names, spec, 0)
     zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [group], [indexer.block_size], context, config.num_blocks)
     actual = set()
@@ -842,7 +842,7 @@ def test_hybrid_hisparse_interleaves_kernel_pages_in_the_core_slab(monkeypatch, 
         (page.data_ptr(), page.numel() * page.element_size())
         for pair in caches.values()
         for component in pair
-        for page in component[5:10]
+        for page in component[pages : 2 * pages]
     }
     assert actual == expected
 

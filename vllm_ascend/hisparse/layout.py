@@ -388,24 +388,10 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 scoring_builder, scoring_config, groups
             ),
         )
-        if not can_pack_indexer:
-            return groups
-
-        # Fill only the slack in the selected device stride. Widening it
-        # can increase recurrent padding and force an early Hot allocation.
-        stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
-        page_alignment = indexer_spec.get_block_stride_alignment()
-        # Each native page must start at an aligned offset within the slab.
-        max_pages = stride // indexer_group.page_size_bytes
-        blocks_per_slab = next(n for n in range(max_pages, 0, -1) if stride % (n * page_alignment) == 0)
-        if blocks_per_slab > 1:
-            # An APC hit must leave room for the other device groups in the selected layout.
-            other_group_blocks = sum(g.max_allocated_blocks_per_request(scoring_config) for g in groups[2:])
-            groups[1] = _pack_indexer_group(indexer_group, indexer_spec, blocks_per_slab, other_group_blocks)
-        elif indexer_spec.block_table_block_size not in (None, indexer_group.block_size):
-            # Hybrid resizing can leave the old table span on a single native page too.
-            native_spec = replace(indexer_spec, block_table_block_size=indexer_group.block_size)
-            groups[1] = replace(indexer_group, kv_cache_specs=dict.fromkeys(indexer_group.layer_names, native_spec))
+        if can_pack_indexer:
+            # Packing must not widen the selected stride and increase recurrent padding.
+            stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
+            groups[1] = _pack_indexer_group(indexer_group, indexer_spec, stride, groups[2:], scoring_config)
         return groups
 
 
@@ -640,7 +626,8 @@ class _HiSparseMambaGroup(KVCacheGroup):
         return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
 
 
-def _uses_local_hisparse(vllm_config: VllmConfig) -> bool:
+def _kv_transfer_allows_page_packing(vllm_config: VllmConfig) -> bool:
+    """Check whether KV transfer is compatible with packed logical pages."""
     transfer = vllm_config.kv_transfer_config
     if transfer is None:
         return True
@@ -658,7 +645,7 @@ def _uses_local_hisparse(vllm_config: VllmConfig) -> bool:
         transfer = MultiConnector._build_child_config(transfer, child)
     connector = KVConnectorFactory.get_connector_class(transfer)
     # TODO: Allow external hits once Core can zero imported pages without treating
-    # logical Indexer IDs as physical blocks (vllm-project/vllm#71224).
+    # logical page IDs as physical block IDs (vllm-project/vllm#71224).
     return connector.get_num_new_matched_tokens is HiSparseConnector.get_num_new_matched_tokens
 
 
@@ -686,14 +673,32 @@ def _can_pack_indexer(
         and spec.cache_sparse_li_c8
         and spec.indexer_cp_size == spec.tokens_per_state == 1
         and all(other == spec for other in group.kv_cache_specs.values())
-        and _uses_local_hisparse(vllm_config)
+        and _kv_transfer_allows_page_packing(vllm_config)
     )
 
 
+def _blocks_per_slab(stride: int, page_bytes: int, alignment: int) -> int:
+    """Each native page must start at an aligned offset within the existing slab."""
+    return next(n for n in range(stride // page_bytes, 0, -1) if stride % (n * alignment) == 0)
+
+
 def _pack_indexer_group(
-    group: KVCacheGroup, spec: AscendSFAIndexerCacheSpec, blocks_per_slab: int, other_group_blocks: int
-) -> PackedIndexerGroup:
+    group: KVCacheGroup,
+    spec: AscendSFAIndexerCacheSpec,
+    stride: int,
+    other_groups: list[KVCacheGroup],
+    vllm_config: VllmConfig,
+) -> KVCacheGroup:
     """Keep native table entries even if hybrid alignment previously enlarged the block."""
+    blocks_per_slab = _blocks_per_slab(stride, group.page_size_bytes, spec.get_block_stride_alignment())
+    if blocks_per_slab == 1:
+        if spec.block_table_block_size in (None, group.block_size):
+            return group
+        native_spec = replace(spec, block_table_block_size=group.block_size)
+        return replace(group, kv_cache_specs=dict.fromkeys(group.layer_names, native_spec))
+
+    # An APC hit must leave room for every other device group.
+    other_group_blocks = sum(g.max_allocated_blocks_per_request(vllm_config) for g in other_groups)
     # mypy --follow-imports skip cannot see the inherited stride field.
     packed_spec = replace(  # type: ignore[call-arg]
         spec,

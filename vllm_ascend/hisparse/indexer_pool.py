@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Local HiSparse Indexer pages backed by the shared device BlockPool.
+"""Local HiSparse pages backed by the shared device BlockPool.
 
 TODO: Switch to Core once per-group blocks_per_slab covers admission,
-prefix reuse, eviction and zeroing (vllm-project/vllm#71224). Keep the C8
+prefix reuse, eviction and zeroing (vllm-project/vllm#71224). Keep the Ascend
 views in binding.py and verify them against Core's block ID mapping.
 """
 
@@ -34,7 +34,7 @@ class PackedIndexerGroup(KVCacheGroup):
         return self.manager_config.params.blocks_per_slab
 
 
-class _IndexerPool(SharedEventQueueBlockPool):
+class _PackedPagePool(SharedEventQueueBlockPool):
     """Logical page IDs in a device block start at block_id * blocks_per_slab.
 
     Core tracks logical references, hashes and reset eligibility here.
@@ -70,10 +70,12 @@ class _IndexerPool(SharedEventQueueBlockPool):
         # are free. Preserve their hashes until the device pool can reset.
         return self.device.get_usage() == 0 and super().reset_prefix_cache()
 
-    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+    def _idle_slabs(self, blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         slab_ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)
-        idle_slabs = [self.device.blocks[i] for i in slab_ids if not self.device.blocks[i].ref_cnt]
-        if idle_slabs:
+        return [self.device.blocks[i] for i in slab_ids if not self.device.blocks[i].ref_cnt]
+
+    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+        if idle_slabs := self._idle_slabs(blocks):
             self.device.touch(idle_slabs)
         super().touch(blocks)
 
@@ -85,9 +87,21 @@ class _IndexerPool(SharedEventQueueBlockPool):
             return 0
         return self.blocks_per_slab - offset - 1
 
-    def get_new_blocks(self, num_blocks: int, last: KVCacheBlock | None = None) -> list[KVCacheBlock]:
+    def slabs_needed(self, new_pages: int, last: KVCacheBlock | None, hits: Sequence[KVCacheBlock]) -> int:
+        if new_pages <= 0 and not hits:
+            return 0
+        # Touching several idle hits in one slab consumes just one device block.
+        idle = len(self._idle_slabs(hits)) if hits else 0
+        return idle + cdiv(max(0, new_pages - self.tail_space(last)), self.blocks_per_slab)
+
+    def get_new_blocks(
+        self, num_blocks: int, last: KVCacheBlock | None = None, zero_ids: list[int] | None = None
+    ) -> list[KVCacheBlock]:
         tail_pages = min(self.tail_space(last), num_blocks)
         new_slabs = self.device.get_new_blocks(cdiv(num_blocks - tail_pages, self.blocks_per_slab))
+        # Zero newly acquired physical blocks once. Never clear a sibling of a live page.
+        if zero_ids is not None:
+            zero_ids.extend(slab.block_id for slab in new_slabs)
         pages = []
         if last is not None and tail_pages:
             start = last.block_id + 1
@@ -135,13 +149,13 @@ class IndexerManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         blocks_per_slab: int
-        # Per-request device blocks budgeted for Resident, Hot and recurrent groups.
+        # Per-request device blocks budgeted for all other device groups.
         other_blocks: int
 
-    block_pool: _IndexerPool
+    block_pool: _PackedPagePool
 
     def __init__(self, kv_cache_group: PackedIndexerGroup, block_pool: BlockPool, **kwargs):
-        page_pool = _IndexerPool(block_pool, kv_cache_group.blocks_per_slab)
+        page_pool = _PackedPagePool(block_pool, kv_cache_group.blocks_per_slab)
         super().__init__(kv_cache_group, block_pool=page_pool, **kwargs)
 
     @classmethod
@@ -157,7 +171,7 @@ class IndexerManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: _IndexerPool,
+        block_pool: _PackedPagePool,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -210,32 +224,16 @@ class IndexerManager(SingleTypeKVCacheManager):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
-        # Only full local pages are supported. Each idle hit slab consumes
-        # one free device block when Core touches all groups' hits.
-        pool = self.block_pool
-        blocks_per_slab = pool.blocks_per_slab
         blocks = new_computed_blocks or self.req_to_blocks.get(request_id, ())
         new_pages = cdiv(num_tokens, self.block_size) - len(blocks)
-        if new_pages <= 0 and not new_computed_blocks:
-            return 0
-        idle_slab_ids = {
-            page.block_id // blocks_per_slab
-            for page in new_computed_blocks
-            if not page.is_null and not pool.device.blocks[page.block_id // blocks_per_slab].ref_cnt
-        }
-        tail_space = pool.tail_space(blocks[-1]) if blocks else 0
-        return len(idle_slab_ids) + cdiv(max(0, new_pages - tail_space), blocks_per_slab)
+        return self.block_pool.slabs_needed(new_pages, blocks[-1] if blocks else None, new_computed_blocks)
 
     def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
         blocks = self.req_to_blocks[request_id]
         count = cdiv(num_tokens, self.block_size) - len(blocks)
         if count <= 0:
             return []
-        pages = self.block_pool.get_new_blocks(count, blocks[-1] if blocks else None)
+        zero_ids = self.new_block_ids if self.records_new_block_ids else None
+        pages = self.block_pool.get_new_blocks(count, blocks[-1] if blocks else None, zero_ids)
         blocks.extend(pages)
-        if self._record_new_block_ids:
-            # Worker zeroing takes physical IDs. Only newly claimed slabs
-            # include page zero. A prefix hit or a tail must never be zeroed.
-            blocks_per_slab = self.block_pool.blocks_per_slab
-            self.new_block_ids.extend(p.block_id // blocks_per_slab for p in pages if p.block_id % blocks_per_slab == 0)
         return pages

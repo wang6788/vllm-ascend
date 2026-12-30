@@ -28,7 +28,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
-from vllm_ascend.hisparse.indexer_pool import PackedIndexerGroup
+from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 
@@ -127,19 +127,19 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
-    packed_indexer_groups_by_layer = {
-        name: group
-        for group in kv_cache_config.kv_cache_groups
-        if isinstance(group, PackedIndexerGroup)
-        for name in group.layer_names
-    }
+    packed_pages = {}
+    for group in kv_cache_config.kv_cache_groups:
+        params = group.manager_config.params
+        if isinstance(params, IndexerManager.Params):
+            for name, spec in group.kv_cache_specs.items():
+                packed_pages[name] = (spec, params.blocks_per_slab)
     # vLLM 0.36.0 returns a plain dict without per-layer spans.
     cache_views: KVCacheViews | None = None
-    if packed_indexer_groups_by_layer and hasattr(kv_caches, "memory"):
+    if packed_pages and hasattr(kv_caches, "memory"):
         cache_views = kv_caches
     layer_spans = cache_views.memory.layer_spans.copy() if cache_views is not None else None
-    if packed_indexer_groups_by_layer:
-        _split_indexer_pages(kv_cache_config, prepared_caches, packed_indexer_groups_by_layer, layer_spans)
+    if packed_pages:
+        _split_packed_pages(kv_cache_config, prepared_caches, packed_pages, layer_spans)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
     _bind_packed_window_views(kv_cache_config, prepared_caches, forward_context)
     kv_caches.update(prepared_caches)
@@ -303,13 +303,13 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
         raise ValueError("HiSparse indexer scales require an explicit supported quantization format.")
 
 
-def _split_indexer_pages(
+def _split_packed_pages(
     config: KVCacheConfig,
     caches: dict[str, Any],
-    groups_by_layer: Mapping[str, PackedIndexerGroup],
+    packed_pages: Mapping[str, tuple[KVCacheSpec, int]],
     layer_spans: dict | None,
 ) -> None:
-    """Expose each slab as consecutive native pages addressed by the Indexer table.
+    """Expose each slab as consecutive native pages addressed by the group block table.
 
     Each logical block ID indexes one kernel page. Packing changes the byte
     stride between pages and leaves the token count per table entry unchanged.
@@ -317,18 +317,16 @@ def _split_indexer_pages(
     layout = KVCacheLayout[config.kv_cache_layout or "BLHNC"]
     for tensor in config.kv_cache_tensors:
         first_layer = tensor.layers[0]
-        group = groups_by_layer.get(first_layer)
-        if group is None:
+        if first_layer not in packed_pages:
             continue
-        blocks_per_slab = group.blocks_per_slab
-        spec = group.kv_cache_specs[first_layer]
+        spec, blocks_per_slab = packed_pages[first_layer]
         page_stride, remainder = divmod(tensor.block_stride, blocks_per_slab)
         if (
             remainder
             or tensor.block_stride % spec.get_block_stride_alignment()
             or page_stride < len(tensor.layers) * spec.page_size_bytes
         ):
-            raise ValueError("Invalid packed HiSparse Indexer block stride.")
+            raise ValueError("Invalid packed HiSparse block stride.")
         # The first layer already includes the pool's storage offset and the
         # tensor offset. Only the relative layer and page strides change.
         descriptor = replace(tensor, offset=0, layer_stride=spec.page_size_bytes, block_stride=page_stride)
@@ -339,7 +337,7 @@ def _split_indexer_pages(
             caches[name] = view
             if layer_spans is not None:
                 if len(layer_spans.get(name, ())) != 1:
-                    raise ValueError(f"Packed HiSparse Indexer requires one contiguous memory span for {name}.")
+                    raise ValueError(f"Packed HiSparse requires one contiguous memory span for {name}.")
                 (span,) = layer_spans[name]
                 start = tensor.offset + i * descriptor.layer_stride
                 layer_spans[name] = tuple(

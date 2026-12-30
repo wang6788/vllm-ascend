@@ -576,11 +576,11 @@ def test_packed_indexer_null_page_does_not_pin_a_slab():
 def test_packed_indexer_slab_lifetime():
     from vllm.v1.core.block_pool import BlockPool
 
-    from vllm_ascend.hisparse.indexer_pool import _IndexerPool
+    from vllm_ascend.hisparse.indexer_pool import _PackedPagePool
 
     k = 5  # Also exercise a non-power-of-two page count.
     device = BlockPool(4, True, 128)
-    pool = _IndexerPool(device, k)
+    pool = _PackedPagePool(device, k)
     pages = pool.get_new_blocks(3 * k)
     hashes = [i.to_bytes(4, "big") for i in range(k)]
     _cache_indexer_pages(pool, pages[:k], hashes)
